@@ -875,8 +875,8 @@ def test_param_count_matches_real_model(
     model = TransformerModel(dataset.cfg, use_einops=True)
     assert counted["total"] == sum(p.numel() for p in model.parameters())
     assert counted["d_vocab"] == dataset.tokenizer.vocab_size
-    word_tables = model.embed.W_E.numel() + sum(p.numel() for p in model.unembed.parameters())
-    assert counted["word_tables"] == word_tables
+    token_tables = model.embed.W_E.numel() + sum(p.numel() for p in model.unembed.parameters())
+    assert counted["token_tables"] == token_tables
 
 
 def test_param_count_works_in_demo_mode(real_pretrain_client: TestClient, monkeypatch: pytest.MonkeyPatch):

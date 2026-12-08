@@ -28,15 +28,15 @@ def count_parameters(cfg: ModelConfig, use_einops: bool = True) -> Dict[str, int
     tensor's shape without allocating memory, so the count includes everything
     the trained model has: norms, biases, positional tables and MoE experts.
 
-    "word_tables" is the token embedding plus the unembedding, the two tables
+    "token_tables" is the token embedding plus the unembedding, the two tables
     with one row per vocabulary entry.
     """
     with torch.device("meta"):
         model = TransformerModel(cfg, use_einops=use_einops)
     total = 0
-    word_tables = 0
+    token_tables = 0
     for name, param in model.named_parameters():
         total += param.numel()
         if name.startswith(("embed.", "unembed.")):
-            word_tables += param.numel()
-    return {"total": total, "word_tables": word_tables, "d_vocab": cfg.d_vocab}
+            token_tables += param.numel()
+    return {"total": total, "token_tables": token_tables, "d_vocab": cfg.d_vocab}
