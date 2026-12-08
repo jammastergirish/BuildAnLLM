@@ -141,10 +141,3 @@ export function applyPreset(config: ModelConfig, preset: string): ModelConfig {
       return base;
   }
 }
-
-export function estimateParams(config: ModelConfig) {
-  const attnParams = config.n_layers * 4 * (config.d_model * config.d_model);
-  const mlpParams = config.n_layers * 2 * (config.d_model * config.d_mlp);
-  const embedParams = config.d_model * 10000;
-  return (attnParams + mlpParams + embedParams) / 1e6;
-}

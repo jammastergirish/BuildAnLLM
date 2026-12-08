@@ -10,6 +10,38 @@ from pretraining.tokenization.tokenizer import (
 )
 
 
+def bpe_simple_target_size(requested: int) -> int:
+    """Vocabulary size the simple BPE tokenizer is trained to: capped at 5,000."""
+    return min(requested, 5000)
+
+
+def sentencepiece_target_size(requested: int) -> int:
+    """Vocabulary size the SentencePiece tokenizer is trained to: capped at 10,000."""
+    return min(requested, 10000)
+
+
+def vocab_size_for(tokenizer_type: str, text: str, requested: int) -> int:
+    """The vocabulary size TransformerDataset will end up with for this text.
+
+    Works it out without training a tokenizer, which for bpe-simple and
+    SentencePiece can take minutes, so the Pre-Training page can show the real
+    parameter count as settings change.
+
+    For bpe-simple the result assumes the text has enough distinct character
+    pairs to make every merge, which holds for any realistic training text.
+    """
+    if tokenizer_type in ("character", "character_torch"):
+        return len(set(text))
+    if tokenizer_type == "bpe-simple":
+        # Training starts from every distinct character, then adds merges.
+        return max(len(set(text)), bpe_simple_target_size(requested))
+    if tokenizer_type in ("bpe-tiktoken", "bpe"):
+        return BPETokenizer().vocab_size
+    if tokenizer_type == "sentencepiece":
+        return sentencepiece_target_size(requested)
+    raise ValueError(f"Unknown tokenizer type: {tokenizer_type}")
+
+
 class TransformerDataset:
     def __init__(
         self,
@@ -47,14 +79,14 @@ class TransformerDataset:
             self.tokenizer = CharacterTokenizerWithTorch(self.text)
         elif self.tokenizer_type == "bpe-simple":
             # Use a reasonable vocab size for simple BPE
-            vocab_size = min(self.cfg.d_vocab if hasattr(self.cfg, 'd_vocab') else 1000, 5000)
+            vocab_size = bpe_simple_target_size(getattr(self.cfg, 'd_vocab', 1000))
             self.tokenizer = SimpleBPETokenizer(self.text, vocab_size=vocab_size)
         elif self.tokenizer_type == "bpe-tiktoken" or self.tokenizer_type == "bpe":
             # Support "bpe" for backward compatibility with old checkpoints
             self.tokenizer = BPETokenizer(self.text)
         elif self.tokenizer_type == "sentencepiece":
             self.tokenizer = SentencePieceTokenizer(
-                self.text, vocab_size=min(self.cfg.d_vocab, 10000)
+                self.text, vocab_size=sentencepiece_target_size(self.cfg.d_vocab)
             )
         else:
             raise ValueError(f"Unknown tokenizer type: {self.tokenizer_type}")

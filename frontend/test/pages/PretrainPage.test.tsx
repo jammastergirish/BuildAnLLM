@@ -5,8 +5,10 @@ import PretrainPage from "../../app/pretrain/page";
 import { fetchJson } from "../../lib/api";
 import { useDemoMode } from "../../lib/demo";
 
+// Tests can set sse.lastEvent to feed the page a server-sent event.
+const sse = vi.hoisted(() => ({ lastEvent: null as null | { type: string; payload: unknown } }));
 vi.mock("../../lib/useSse", () => ({
-  useSse: () => ({ lastEvent: null, error: null }),
+  useSse: () => ({ lastEvent: sse.lastEvent, error: null }),
 }));
 
 vi.mock("../../lib/useScrollSpy", () => ({
@@ -79,6 +81,51 @@ describe("PretrainPage", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("shows the parameter count the backend works out", async () => {
+    fetchJsonMock.mockImplementation(async (path) => {
+      if (path === "/api/pretrain/data-sources") return defaultDataSources;
+      if (path === "/api/pretrain/param-count") {
+        return { total: 28952576, word_tables: 25731584, d_vocab: 50257 };
+      }
+      if (path === "/api/docs/model-code") return { snippets: [] };
+      return {};
+    });
+    render(<PretrainPage />);
+    expect(await screen.findByText(/28\.95M/)).toBeInTheDocument();
+    expect(screen.getByText("of which 25.73 million are the word tables")).toBeInTheDocument();
+  });
+
+  it("shows live samples newest first", async () => {
+    fetchJsonMock.mockImplementation(async (path) => {
+      if (path === "/api/pretrain/data-sources") return defaultDataSources;
+      if (path === "/api/docs/model-code") return { snippets: [] };
+      return {};
+    });
+    const { rerender } = render(<PretrainPage />);
+    expect(screen.getByRole("link", { name: "Samples" })).toBeInTheDocument();
+
+    const sample = (iter: number, elapsed: number, text: string) => ({
+      type: "sample",
+      payload: { iter, elapsed_time: elapsed, on_demand: false, prompt: "It was", text },
+    });
+    act(() => {
+      sse.lastEvent = sample(0, 0, " zqx qq");
+    });
+    rerender(<PretrainPage />);
+    act(() => {
+      sse.lastEvent = sample(1000, 180, " a cold day");
+    });
+    rerender(<PretrainPage />);
+
+    const labels = await screen.findAllByText(/^step \d/);
+    expect(labels.map((node) => node.textContent)).toEqual([
+      "step 1,000 · 3 min",
+      "step 0 · before training",
+    ]);
+    expect(screen.getByText(/a cold day/)).toBeInTheDocument();
+    sse.lastEvent = null;
   });
 
   it("switches tokenizer when preset changes", () => {

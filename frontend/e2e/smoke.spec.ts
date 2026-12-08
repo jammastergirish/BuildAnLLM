@@ -209,6 +209,11 @@ test("finetune page loads latest checkpoint", async ({ page }) => {
 
 test("inference page loads diagnostics data", async ({ page }) => {
   await page.goto("/inference", { waitUntil: "networkidle" });
+  // The prompt box starts empty, with "First Citizen:" only as a placeholder.
+  const promptBox = page.getByPlaceholder("First Citizen:");
+  await expect(promptBox).toHaveValue("");
+  await expect(page.getByRole("button", { name: "Generate" })).toBeDisabled();
+  await promptBox.fill("It was a cold morning");
   await expect(page.getByRole("button", { name: "Generate" })).toBeEnabled();
   await expect(page.getByText(/1\. A/)).toBeVisible();
 });

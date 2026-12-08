@@ -18,13 +18,12 @@ import LossLandscape3D from "../../components/LossLandscape3D";
 import { fetchJson, makeFormData, CodeSnippet, JobStatus } from "../../lib/api";
 import { useSse } from "../../lib/useSse";
 import { useScrollSpy } from "../../lib/useScrollSpy";
-import { formatDuration, formatTimestamp } from "../../lib/time";
+import { formatDuration, formatSampleLabel, formatTimestamp } from "../../lib/time";
 import { useDemoMode } from "../../lib/demo";
 import {
   defaultModelConfig,
   applyPreset,
   applySizePreset,
-  estimateParams,
   ModelConfig,
   ModelSize,
 } from "../../lib/modelConfig";
@@ -48,11 +47,31 @@ const pretrainSections = [
   { id: "understand-model", label: "Understand" },
   { id: "train-model", label: "Train" },
   { id: "live-metrics", label: "Metrics" },
+  { id: "samples", label: "Samples" },
   { id: "dynamics", label: "Dynamics" },
   { id: "inspect-batch", label: "Inspect batch" },
   { id: "eval-history", label: "Evaluation history" },
   { id: "logs", label: "Logs" },
 ];
+
+// A completion written by the live model while it trains (a "sample" event).
+type SamplePayload = {
+  iter: number;
+  elapsed_time: number;
+  on_demand: boolean;
+  prompt: string;
+  text: string;
+  dropped_characters?: string[];
+  error?: string;
+};
+
+type ParamCount = { total: number; word_tables: number; d_vocab: number };
+
+const defaultSampleSettings = {
+  prompt: "It was a cold morning in London and",
+  interval: 250,
+  max_new_tokens: 60,
+};
 
 // Type for pretraining data source from API
 type DataSource = {
@@ -96,6 +115,11 @@ export default function PretrainPage() {
   const [sortColumn, setSortColumn] = useState<keyof DataSource | "name" | null>(null);
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [autoStart, setAutoStart] = useState(true);
+  const [sampleSettings, setSampleSettings] = useState(defaultSampleSettings);
+  const [samples, setSamples] = useState<SamplePayload[]>([]);
+  const [isSampling, setIsSampling] = useState(false);
+  const [paramCount, setParamCount] = useState<ParamCount | null>(null);
+  const [paramCountError, setParamCountError] = useState<string | null>(null);
   const [trainingParams, setTrainingParams] = useState({
     batch_size: 32,
     epochs: 10,
@@ -225,6 +249,10 @@ export default function PretrainPage() {
         setLogs((prev) => [withTimestamp(message), ...prev].slice(0, 200));
       }
     }
+    if (lastEvent.type === "sample") {
+      const payload = lastEvent.payload as SamplePayload;
+      setSamples((prev) => [payload, ...prev]);
+    }
     if (lastEvent.type === "done") {
       const payload = lastEvent.payload as JobStatus;
       setJob((prev) => (prev ? { ...prev, ...payload } : payload));
@@ -242,10 +270,40 @@ export default function PretrainPage() {
   }, [sseError]);
 
 
-  const estimatedParams = useMemo(
-    () => estimateParams({ ...modelConfig, use_einops: useEinops }),
-    [modelConfig, useEinops]
-  );
+  // Ask the backend to build this model and count it, so the figure always
+  // matches the model a job would train. Wait for settings to stop changing.
+  useEffect(() => {
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const { trainingTextPaths, fileToUpload } = await collectTrainingText();
+        const payload = {
+          model_config: { ...modelConfig, use_einops: useEinops },
+          tokenizer_type: tokenizerType,
+          use_einops: useEinops,
+          training_text_paths: trainingTextPaths.length > 0 ? trainingTextPaths : undefined,
+        };
+        const data = await fetchJson<ParamCount>("/api/pretrain/param-count", {
+          method: "POST",
+          body: makeFormData(payload, fileToUpload, "training_file"),
+        });
+        if (!cancelled) {
+          setParamCount(typeof data?.total === "number" ? data : null);
+          setParamCountError(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setParamCount(null);
+          setParamCountError((err as Error).message);
+        }
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modelConfig, useEinops, tokenizerType, selectedDataSources, dataSources, includedUploadedFiles, trainingFiles]);
   const diagramDot = useMemo(() => generateGraphvizArchitecture(modelConfig), [modelConfig]);
   const attentionType =
     modelConfig.n_kv_heads === modelConfig.n_heads
@@ -378,22 +436,40 @@ export default function PretrainPage() {
     }
   };
 
+  // The training text a job would use: the selected sources plus any included
+  // uploads. Used both to start a job and to count the model's parameters.
+  const collectTrainingText = async () => {
+    // Collect all selected training text paths from dataSources
+    const trainingTextPaths = Array.from(selectedDataSources)
+      .map((name) => dataSources.find((s) => s.name === name)?.filename)
+      .filter((f): f is string => Boolean(f));
+
+    // Default to orwell if nothing selected and no file uploaded
+    if (trainingTextPaths.length === 0 && includedUploadedFiles.size === 0) {
+      const orwell = dataSources.find((s) => s.name === "George Orwell");
+      if (orwell) {
+        trainingTextPaths.push(orwell.filename);
+      }
+    }
+
+    // Combine all included uploaded files into one blob if any are selected
+    let fileToUpload: File | undefined;
+    const includedFiles = trainingFiles.filter((f) => includedUploadedFiles.has(f.name));
+    if (includedFiles.length > 0) {
+      const texts = await Promise.all(
+        includedFiles.map((f) => f.text())
+      );
+      const combinedText = texts.join("\n\n");
+      fileToUpload = new File([combinedText], "combined_upload.txt", { type: "text/plain" });
+    }
+    return { trainingTextPaths, fileToUpload };
+  };
+
   const createJob = async () => {
     setError(null);
     setIsCreating(true);
     try {
-      // Collect all selected training text paths from dataSources
-      const trainingTextPaths = Array.from(selectedDataSources)
-        .map((name) => dataSources.find((s) => s.name === name)?.filename)
-        .filter((f): f is string => Boolean(f));
-
-      // Default to orwell if nothing selected and no file uploaded
-      if (trainingTextPaths.length === 0 && includedUploadedFiles.size === 0) {
-        const orwell = dataSources.find((s) => s.name === "George Orwell");
-        if (orwell) {
-          trainingTextPaths.push(orwell.filename);
-        }
-      }
+      const { trainingTextPaths, fileToUpload } = await collectTrainingText();
 
       const payload = {
         model_config: { ...modelConfig, use_einops: useEinops },
@@ -402,18 +478,8 @@ export default function PretrainPage() {
         training: trainingParams,
         training_text_paths: trainingTextPaths.length > 0 ? trainingTextPaths : undefined,
         auto_start: autoStart,
+        sampling: sampleSettings,
       };
-
-      // Combine all included uploaded files into one blob if any are selected
-      let fileToUpload: File | undefined;
-      const includedFiles = trainingFiles.filter((f) => includedUploadedFiles.has(f.name));
-      if (includedFiles.length > 0) {
-        const texts = await Promise.all(
-          includedFiles.map((f) => f.text())
-        );
-        const combinedText = texts.join("\n\n");
-        fileToUpload = new File([combinedText], "combined_upload.txt", { type: "text/plain" });
-      }
 
       const form = makeFormData(payload, fileToUpload, "training_file");
       const data = await fetchJson<JobStatus>("/api/pretrain/jobs", {
@@ -421,6 +487,7 @@ export default function PretrainPage() {
         body: form,
       });
       setJob(data);
+      setSamples([]);
       setMetrics(null);
       setLogs([]);
       setMetricsHistory([]);
@@ -460,6 +527,20 @@ export default function PretrainPage() {
     await fetchJson(`/api/pretrain/jobs/${job.job_id}/resume`, { method: "POST" });
   };
 
+  const sampleNow = async () => {
+    if (!job) return;
+    setIsSampling(true);
+    setError(null);
+    try {
+      // The sample also arrives as an event, which adds it to the list.
+      await fetchJson(`/api/pretrain/jobs/${job.job_id}/sample`, { method: "POST" });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setIsSampling(false);
+    }
+  };
+
   const handlePrimaryAction = async () => {
     if (!job || isInactive) {
       await createJob();
@@ -484,6 +565,7 @@ export default function PretrainPage() {
 
     // Reset all training state
     setJob(null);
+    setSamples([]);
     setMetrics(null);
     setMetricsHistory([]);
     setEvalHistory([]);
@@ -1266,7 +1348,31 @@ export default function PretrainPage() {
           </details>
 
           <div className="grid-3" style={{ marginTop: 16 }}>
-            <StatCard label="Parameters" value={`${estimatedParams.toFixed(1)}M`} />
+            <StatCard
+              label="Parameters"
+              value={
+                paramCount ? (
+                  <>
+                    {(paramCount.total / 1e6).toFixed(2)}M
+                    <span
+                      style={{
+                        display: "block",
+                        marginTop: 4,
+                        fontSize: "0.8rem",
+                        fontWeight: 400,
+                        color: "var(--ink-2)",
+                      }}
+                    >
+                      of which {(paramCount.word_tables / 1e6).toFixed(2)} million are the word tables
+                    </span>
+                  </>
+                ) : paramCountError ? (
+                  "-"
+                ) : (
+                  "…"
+                )
+              }
+            />
             <StatCard label="Batch Size" value={trainingParams.batch_size} />
             <StatCard label="Learning Rate" value={trainingParams.learning_rate} />
           </div>
@@ -1520,6 +1626,130 @@ export default function PretrainPage() {
         </div>
 
 
+      </section>
+
+      <section id="samples" className="section scroll-section">
+        <div className="section-title">
+          <h2>Samples</h2>
+          <p>What the model writes as it learns.</p>
+        </div>
+        <div className="card">
+          <div className="grid-3">
+            <div style={{ gridColumn: "span 3" }}>
+              <label htmlFor="sample-prompt">Prompt</label>
+              <input
+                id="sample-prompt"
+                type="text"
+                value={sampleSettings.prompt}
+                disabled={Boolean(job)}
+                onChange={(event) =>
+                  setSampleSettings((prev) => ({ ...prev, prompt: event.target.value }))
+                }
+              />
+            </div>
+            <div>
+              <label htmlFor="sample-interval">Sample every (steps)</label>
+              <input
+                id="sample-interval"
+                type="number"
+                min={0}
+                value={sampleSettings.interval}
+                disabled={Boolean(job)}
+                onChange={(event) =>
+                  setSampleSettings((prev) => ({ ...prev, interval: Number(event.target.value) }))
+                }
+              />
+            </div>
+            <div>
+              <label htmlFor="sample-max-tokens">Max new tokens</label>
+              <input
+                id="sample-max-tokens"
+                type="number"
+                min={1}
+                max={500}
+                value={sampleSettings.max_new_tokens}
+                disabled={Boolean(job)}
+                onChange={(event) =>
+                  setSampleSettings((prev) => ({
+                    ...prev,
+                    max_new_tokens: Number(event.target.value),
+                  }))
+                }
+              />
+            </div>
+            <div style={{ display: "flex", alignItems: "flex-end" }}>
+              <button
+                type="button"
+                className="secondary"
+                onClick={sampleNow}
+                disabled={isDemo || !job || isInactive || isSampling || sampleSettings.interval <= 0}
+              >
+                {isSampling ? "Writing..." : "Sample now"}
+              </button>
+            </div>
+          </div>
+          <p style={{ color: "var(--ink-2)", marginBottom: 0 }}>
+            The model completes the prompt once before training starts, then every{" "}
+            {sampleSettings.interval.toLocaleString("en-US")} steps. Every sample uses the same
+            prompt, temperature and random seed, so any change between samples comes from training.
+            Set the interval to 0 to turn samples off. These settings are fixed once training starts.
+          </p>
+
+          <div style={{ marginTop: 20, display: "flex", flexDirection: "column", gap: 16 }}>
+            {samples.length === 0 ? (
+              <p style={{ fontSize: "1.25rem", color: "var(--ink-2)", margin: 0 }}>
+                {job ? "Waiting for the first sample..." : "Start training to see the model write."}
+              </p>
+            ) : (
+              samples.map((sample, index) => (
+                <div
+                  key={`${sample.iter}-${sample.elapsed_time}-${index}`}
+                  style={{
+                    padding: "16px 20px",
+                    borderRadius: 12,
+                    background: "var(--bg-1)",
+                    border: index === 0 ? "2px solid var(--accent)" : "1px solid var(--stroke)",
+                  }}
+                >
+                  <div
+                    style={{
+                      fontSize: "1.1rem",
+                      fontWeight: 700,
+                      color: "var(--accent)",
+                      marginBottom: 8,
+                    }}
+                  >
+                    {formatSampleLabel(sample.iter, sample.elapsed_time)}
+                    {sample.on_demand ? " · on demand" : ""}
+                  </div>
+                  {sample.error ? (
+                    <p style={{ fontSize: "1.25rem", margin: 0 }}>{sample.error}</p>
+                  ) : (
+                    <p
+                      style={{
+                        fontSize: "1.6rem",
+                        lineHeight: 1.5,
+                        margin: 0,
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                        fontFamily: "Georgia, 'Times New Roman', serif",
+                      }}
+                    >
+                      <span style={{ color: "var(--ink-2)" }}>{sample.prompt}</span>
+                      <span style={{ color: "var(--ink-1)" }}>{sample.text}</span>
+                    </p>
+                  )}
+                  {sample.dropped_characters && sample.dropped_characters.length > 0 && (
+                    <p style={{ color: "var(--ink-2)", margin: "8px 0 0" }}>
+                      Left out of the prompt, because the training text never uses them:{" "}
+                      {sample.dropped_characters.map((c) => JSON.stringify(c)).join(" ")}
+                    </p>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
       </section>
 
       <section id="dynamics" className="section scroll-section">

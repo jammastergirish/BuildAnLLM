@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from queue import Queue, Empty
 from typing import Any, Callable, Dict, Optional
 
+from backend.app.services.samples import generate_sample
+
 
 @dataclass
 class JobEvent:
@@ -32,6 +34,15 @@ class EventQueue:
 
 
 @dataclass
+class SampleSettings:
+    """What to write, and how often, while a pre-training job runs."""
+
+    prompt: str
+    interval: int
+    max_new_tokens: int
+
+
+@dataclass
 class TrainingJob:
     """State for a training job (pretrain or finetune)."""
 
@@ -52,6 +63,7 @@ class TrainingJob:
     _stop_event: threading.Event = field(default_factory=threading.Event)
     _thread: Optional[threading.Thread] = None
     last_metrics: Optional[Dict[str, Any]] = None
+    sample_settings: Optional[SampleSettings] = None
 
     def start(self, paused: bool = False) -> None:
         if self._thread and self._thread.is_alive():
@@ -108,6 +120,7 @@ class TrainingJob:
             self.events.put("log", {"message": log_line, "iter": self.step})
             print(log_line, flush=True)
             self.events.put("metrics", payload)
+            self._maybe_sample()
             if self.step >= self.trainer.max_iters and self.status != "canceled":
                 self.trainer.save_checkpoint(self.trainer.max_iters, is_final=True)
                 if hasattr(self.trainer, "save_loss_graph"):
@@ -119,6 +132,12 @@ class TrainingJob:
 
     def _run_loop(self) -> None:
         try:
+            if self.sample_settings is not None and self.step == 0:
+                # A baseline before any training: what the model writes
+                # when it knows nothing.
+                with self.lock:
+                    sample = self._generate_sample()
+                self.events.put("sample", sample)
             while not self._stop_event.is_set() and self.step < self.trainer.max_iters:
                 if not self._run_event.is_set():
                     time.sleep(0.1)
@@ -131,10 +150,13 @@ class TrainingJob:
                     payload["iter"] = self.step
                     payload["max_iters"] = self.trainer.max_iters
                     payload.update(self._timing_payload())
+                    sample = self._generate_sample() if self._sample_due() else None
                 log_line = _format_log_line(self.kind, self.step, self.trainer.max_iters, metrics, payload)
                 self.events.put("log", {"message": log_line, "iter": self.step})
                 print(log_line, flush=True)
                 self.events.put("metrics", payload)
+                if sample is not None:
+                    self.events.put("sample", sample)
 
                 if self.eval_interval > 0 and self.step % self.eval_interval == 0:
                     losses = self.trainer.estimate_loss()
@@ -160,6 +182,45 @@ class TrainingJob:
             self.status = "error"
             self._freeze_time()
             self.events.put("error", {"message": self.error})
+
+    def sample_now(self) -> Dict[str, Any]:
+        """Write a sample on demand, including while the job is paused."""
+        with self.lock:
+            sample = self._generate_sample(on_demand=True)
+        self.events.put("sample", sample)
+        return sample
+
+    def _sample_due(self) -> bool:
+        settings = self.sample_settings
+        return (
+            settings is not None
+            and settings.interval > 0
+            and self.step % settings.interval == 0
+        )
+
+    def _maybe_sample(self) -> None:
+        """Called with the lock held, after a step."""
+        if self._sample_due():
+            self.events.put("sample", self._generate_sample())
+
+    def _generate_sample(self, on_demand: bool = False) -> Dict[str, Any]:
+        """Generate from the live model. The caller must hold self.lock."""
+        settings = self.sample_settings
+        if settings is None:
+            raise ValueError("This job was not set up to write samples")
+        result = generate_sample(
+            self.trainer.model,
+            self.trainer.tokenizer,
+            self.trainer.device,
+            settings.prompt,
+            settings.max_new_tokens,
+        )
+        return {
+            "iter": self.step,
+            "elapsed_time": self._elapsed_time(),
+            "on_demand": on_demand,
+            **result,
+        }
 
     def _status_payload(self) -> Dict[str, Any]:
         return {

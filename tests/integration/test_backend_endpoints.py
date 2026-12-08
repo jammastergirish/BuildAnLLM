@@ -739,3 +739,153 @@ def test_data_source_content_works_in_demo_mode(api_client: TestClient, monkeypa
     
     data = response.json()
     assert "content" in data
+
+
+# --- Live samples and parameter counts, against the real model pipeline ---
+
+SAMPLE_TEXT = (
+    "It was a bright cold day in April, and the clocks were striking thirteen. "
+    "Winston Smith, his chin nuzzled into his breast in an effort to escape the vile wind, "
+    "slipped quickly through the glass doors of Victory Mansions. "
+) * 40
+
+
+@pytest.fixture
+def real_pretrain_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> TestClient:
+    """A client whose pre-training jobs build and train a real (tiny) model."""
+    from backend.app.core.jobs import JobRegistry
+    from backend.app.main import app
+    import backend.app.routers.pretrain as pretrain
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pretrain, "job_registry", JobRegistry())
+    monkeypatch.setattr(pretrain, "get_device", lambda: torch.device("cpu"))
+    return TestClient(app)
+
+
+def _tiny_config() -> dict:
+    return ModelConfig(d_model=32, n_heads=2, d_head=16, d_mlp=64, n_layers=1, n_ctx=32).to_dict()
+
+
+def _read_sse(client: TestClient, path: str) -> list[tuple[str, dict]]:
+    events = []
+    with client.stream("GET", path) as response:
+        event = None
+        for line in response.iter_lines():
+            if line.startswith("event: "):
+                event = line[len("event: "):]
+            elif line.startswith("data: ") and event:
+                events.append((event, json.loads(line[len("data: "):])))
+                event = None
+    return events
+
+
+def test_pretrain_job_sends_sample_events(real_pretrain_client: TestClient):
+    """A baseline sample at step 0, one every interval, and one on demand."""
+    payload = {
+        "model_config": _tiny_config(),
+        "tokenizer_type": "character",
+        "training": {"batch_size": 2, "epochs": 1, "max_steps_per_epoch": 50,
+                     "eval_interval": 0, "save_interval": 0},
+        "auto_start": False,
+        # "Q" and "~" never appear in the training text, so a character
+        # tokenizer must leave them out rather than crash.
+        "sampling": {"prompt": "Q~It was a cold", "interval": 2, "max_new_tokens": 12},
+    }
+    response = real_pretrain_client.post(
+        "/api/pretrain/jobs",
+        data={"payload": json.dumps(payload)},
+        files={"training_file": ("text.txt", SAMPLE_TEXT, "text/plain")},
+    )
+    assert response.status_code == 200
+    job_id = response.json()["job_id"]
+    base = f"/api/pretrain/jobs/{job_id}"
+
+    for _ in range(4):
+        assert real_pretrain_client.post(f"{base}/step", json={}).status_code == 200
+    on_demand = real_pretrain_client.post(f"{base}/sample")
+    assert on_demand.status_code == 200
+    assert on_demand.json()["on_demand"] is True
+    assert on_demand.json()["iter"] == 4
+
+    real_pretrain_client.post(f"{base}/cancel")
+    samples = [data for event, data in _read_sse(real_pretrain_client, f"{base}/events") if event == "sample"]
+
+    # Step 0 before training, then every 2 steps, then the on-demand one.
+    assert [s["iter"] for s in samples] == [0, 2, 4, 4]
+    assert [s["on_demand"] for s in samples] == [False, False, False, True]
+    for sample in samples:
+        assert sample["prompt"] == "It was a cold"
+        assert sample["dropped_characters"] == ["Q", "~"]
+        assert isinstance(sample["text"], str) and sample["text"]
+        assert sample["elapsed_time"] >= 0
+
+    import backend.app.routers.pretrain as pretrain
+
+    assert pretrain.job_registry.get(job_id).trainer.model.training  # left in training mode
+
+
+def test_sample_now_needs_sampling_enabled(real_pretrain_client: TestClient):
+    payload = {
+        "model_config": _tiny_config(),
+        "tokenizer_type": "character",
+        "training": {"batch_size": 2, "epochs": 1, "max_steps_per_epoch": 5,
+                     "eval_interval": 0, "save_interval": 0},
+        "auto_start": False,
+    }
+    response = real_pretrain_client.post(
+        "/api/pretrain/jobs",
+        data={"payload": json.dumps(payload)},
+        files={"training_file": ("text.txt", SAMPLE_TEXT, "text/plain")},
+    )
+    job_id = response.json()["job_id"]
+    assert real_pretrain_client.post(f"/api/pretrain/jobs/{job_id}/sample").status_code == 400
+    real_pretrain_client.post(f"/api/pretrain/jobs/{job_id}/cancel")
+
+
+@pytest.mark.parametrize(
+    "preset, tokenizer_type, moe",
+    [
+        ("gpt_small", "character", False),
+        ("gpt_small", "bpe-tiktoken", False),
+        ("llama_small", "character", False),
+        ("llama_small", "character", True),
+    ],
+)
+def test_param_count_matches_real_model(
+    real_pretrain_client: TestClient, preset: str, tokenizer_type: str, moe: bool
+):
+    """The Pre-Training page's figure equals sum(p.numel()) of the model a job builds."""
+    from pretraining.data.dataset import TransformerDataset
+    from pretraining.model.model import TransformerModel
+
+    cfg = getattr(ModelConfig, preset)()
+    if moe:
+        cfg.use_moe, cfg.num_experts, cfg.num_experts_per_tok = True, 4, 2
+    payload = {"model_config": cfg.to_dict(), "tokenizer_type": tokenizer_type, "use_einops": True}
+    response = real_pretrain_client.post(
+        "/api/pretrain/param-count",
+        data={"payload": json.dumps(payload)},
+        files={"training_file": ("text.txt", SAMPLE_TEXT, "text/plain")},
+    )
+    assert response.status_code == 200
+    counted = response.json()
+
+    dataset = TransformerDataset(SAMPLE_TEXT, ModelConfig.from_dict(cfg.to_dict()), tokenizer_type=tokenizer_type)
+    model = TransformerModel(dataset.cfg, use_einops=True)
+    assert counted["total"] == sum(p.numel() for p in model.parameters())
+    assert counted["d_vocab"] == dataset.tokenizer.vocab_size
+    word_tables = model.embed.W_E.numel() + sum(p.numel() for p in model.unembed.parameters())
+    assert counted["word_tables"] == word_tables
+
+
+def test_param_count_works_in_demo_mode(real_pretrain_client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DEMO_MODE", "true")
+    payload = {"model_config": ModelConfig.gpt_small().to_dict(), "tokenizer_type": "bpe-tiktoken"}
+    response = real_pretrain_client.post(
+        "/api/pretrain/param-count",
+        data={"payload": json.dumps(payload)},
+        files={"training_file": ("text.txt", SAMPLE_TEXT, "text/plain")},
+    )
+    assert response.status_code == 200
+    assert response.json()["total"] == 28_952_576  # GPT-2 small with the GPT-2 vocabulary
