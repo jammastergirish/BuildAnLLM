@@ -142,6 +142,11 @@ def api_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> TestClient:
     pretrain.job_registry = JobRegistry()
     finetune.job_registry = JobRegistry()
     inference.inference_registry = InferenceRegistry()
+    # Each test starts with no active training job.
+    from backend.app.core import state
+    from backend.app.core.active import ActiveJobs
+
+    monkeypatch.setattr(state, "active_jobs", ActiveJobs())
 
     def quiet_start(self, paused: bool = False) -> None:
         if paused:
@@ -751,16 +756,23 @@ SAMPLE_TEXT = (
 
 
 @pytest.fixture
-def real_pretrain_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> TestClient:
+def real_pretrain_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """A client whose pre-training jobs build and train a real (tiny) model."""
     from backend.app.core.jobs import JobRegistry
     from backend.app.main import app
     import backend.app.routers.pretrain as pretrain
 
+    from backend.app.core import state
+    from backend.app.core.active import ActiveJobs
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pretrain, "job_registry", JobRegistry())
+    monkeypatch.setattr(state, "active_jobs", ActiveJobs())
     monkeypatch.setattr(pretrain, "get_device", lambda: torch.device("cpu"))
-    return TestClient(app)
+    client = TestClient(app)
+    yield client
+    # Stop whatever a test left running, so its thread doesn't outlive the test.
+    state.active_jobs.stop()
 
 
 def _tiny_config() -> dict:
@@ -808,8 +820,11 @@ def test_pretrain_job_sends_sample_events(real_pretrain_client: TestClient):
     assert on_demand.json()["on_demand"] is True
     assert on_demand.json()["iter"] == 4
 
-    real_pretrain_client.post(f"{base}/cancel")
-    samples = [data for event, data in _read_sse(real_pretrain_client, f"{base}/events") if event == "sample"]
+    import backend.app.routers.pretrain as pretrain
+
+    assert pretrain.job_registry.get(job_id).trainer.model.training  # left in training mode
+
+    samples = real_pretrain_client.get(f"{base}/snapshot").json()["samples"]
 
     # Step 0 before training, then every 2 steps, then the on-demand one.
     assert [s["iter"] for s in samples] == [0, 2, 4, 4]
@@ -819,10 +834,6 @@ def test_pretrain_job_sends_sample_events(real_pretrain_client: TestClient):
         assert sample["dropped_characters"] == ["Q", "~"]
         assert isinstance(sample["text"], str) and sample["text"]
         assert sample["elapsed_time"] >= 0
-
-    import backend.app.routers.pretrain as pretrain
-
-    assert pretrain.job_registry.get(job_id).trainer.model.training  # left in training mode
 
 
 def test_sample_now_needs_sampling_enabled(real_pretrain_client: TestClient):
@@ -889,3 +900,123 @@ def test_param_count_works_in_demo_mode(real_pretrain_client: TestClient, monkey
     )
     assert response.status_code == 200
     assert response.json()["total"] == 28_952_576  # GPT-2 small with the GPT-2 vocabulary
+
+
+# --- One job at a time, reattaching, and stopping ---
+
+
+def _start_tiny_pretrain(client: TestClient, **overrides) -> str:
+    payload = {
+        "model_config": _tiny_config(),
+        "tokenizer_type": "character",
+        "training": {"batch_size": 2, "epochs": 1, "max_steps_per_epoch": 6,
+                     "eval_interval": 2, "eval_iters": 1, "save_interval": 0},
+        "auto_start": False,
+        "sampling": {"prompt": "It was a cold", "interval": 3, "max_new_tokens": 8},
+    }
+    payload.update(overrides)
+    response = client.post(
+        "/api/pretrain/jobs",
+        data={"payload": json.dumps(payload)},
+        files={"training_file": ("text.txt", SAMPLE_TEXT, "text/plain")},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["job_id"]
+
+
+def test_second_start_is_refused_with_409(api_client: TestClient):
+    """While one job is running or paused, no other job of any kind may start."""
+    payload = {"model_config": ModelConfig.gpt_small().to_dict(), "tokenizer_type": "character",
+               "auto_start": False}
+    first = api_client.post("/api/pretrain/jobs", data={"payload": json.dumps(payload)})
+    assert first.status_code == 200
+    first_id = first.json()["job_id"]
+
+    second = api_client.post("/api/pretrain/jobs", data={"payload": json.dumps(payload)})
+    assert second.status_code == 409
+    detail = second.json()["detail"]
+    assert detail["active_job"]["job_id"] == first_id
+    assert detail["active_job"]["kind"] == "pretrain"
+    assert detail["active_job"]["iter"] == 0
+    assert "created_at" in detail["active_job"]
+    assert "pre-training" in detail["message"] and "step 0" in detail["message"]
+
+    # A different kind of job is refused too.
+    sft = api_client.post(
+        "/api/finetune/jobs",
+        data={"payload": json.dumps({"checkpoint_id": "checkpoints/dummy.pt", "auto_start": False})},
+    )
+    assert sft.status_code == 409
+
+    active = api_client.get("/api/jobs/active").json()["job"]
+    assert active["job_id"] == first_id and active["page"] == "/pretrain"
+
+    # Once stopped, a new job may start.
+    assert api_client.post("/api/jobs/stop", json={"job_id": first_id}).json()["stopped"]["job_id"] == first_id
+    assert api_client.get("/api/jobs/active").json()["job"] is None
+    assert api_client.post("/api/pretrain/jobs", data={"payload": json.dumps(payload)}).status_code == 200
+
+
+def test_reattach_returns_full_history(real_pretrain_client: TestClient):
+    """A page that reloads gets every sample and evaluation so far, not only new events."""
+    job_id = _start_tiny_pretrain(real_pretrain_client, auto_start=True)
+    for _ in range(200):
+        if real_pretrain_client.get(f"/api/pretrain/jobs/{job_id}").json()["status"] == "completed":
+            break
+        time.sleep(0.05)
+
+    # The finished run is still the current job, so a reloaded page finds it.
+    current = real_pretrain_client.get("/api/jobs/current").json()["job"]
+    assert current["job_id"] == job_id and current["status"] == "completed"
+    assert current["active"] is False
+    assert current["final_checkpoint"].endswith("final_model.pt")
+    assert real_pretrain_client.get("/api/jobs/active").json()["job"] is None
+
+    # The event stream starts with everything so far.
+    events = _read_sse(real_pretrain_client, f"/api/pretrain/jobs/{job_id}/events")
+    assert events[0][0] == "snapshot"
+    snapshot = events[0][1]
+    assert [s["iter"] for s in snapshot["samples"]] == [0, 3, 6]
+    assert [e["iter"] for e in snapshot["evals"]] == [2, 4, 6]
+    assert [p["iter"] for p in snapshot["metrics"]] == [1, 2, 3, 4, 5, 6]
+    assert snapshot["settings"]["sampling"]["prompt"] == "It was a cold"
+    assert snapshot["settings"]["tokenizer_type"] == "character"
+    assert snapshot["job"]["status"] == "completed"
+    assert events[-1][0] == "done"
+
+    # The same history is available without a stream.
+    assert real_pretrain_client.get(f"/api/pretrain/jobs/{job_id}/snapshot").json()["samples"] == snapshot["samples"]
+
+
+def test_stop_ends_the_job_and_frees_the_model(real_pretrain_client: TestClient):
+    import gc
+    import weakref
+
+    import backend.app.routers.pretrain as pretrain
+
+    job_id = _start_tiny_pretrain(
+        real_pretrain_client,
+        auto_start=True,
+        training={"batch_size": 2, "epochs": 1, "max_steps_per_epoch": 100000,
+                  "eval_interval": 0, "save_interval": 0},
+    )
+    job = pretrain.job_registry.get(job_id)
+    for _ in range(200):
+        if job.step > 2:
+            break
+        time.sleep(0.02)
+    assert job.thread_alive
+    model_ref = weakref.ref(job.trainer.model)
+
+    stopped = real_pretrain_client.post("/api/jobs/stop", json={}).json()["stopped"]
+    assert stopped["job_id"] == job_id and stopped["status"] == "canceled"
+
+    assert not job.thread_alive  # the training thread has ended
+    step_after_stop = job.step
+    time.sleep(0.2)
+    assert job.step == step_after_stop  # and it is not still training
+    assert job.trainer is None
+    gc.collect()
+    assert model_ref() is None  # the model has been freed
+    assert real_pretrain_client.get(f"/api/pretrain/jobs/{job_id}").status_code == 404
+    assert real_pretrain_client.get("/api/jobs/current").json()["job"] is None

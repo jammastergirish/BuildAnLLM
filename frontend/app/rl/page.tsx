@@ -10,6 +10,14 @@ import SideNav from "../../components/SideNav";
 import StatCard from "../../components/StatCard";
 import { fetchJson, Checkpoint } from "../../lib/api";
 import { useDemoMode } from "../../lib/demo";
+import {
+  CurrentJob,
+  JOB_KIND_LABELS,
+  describeJobProgress,
+  fetchCurrentJob,
+  readApiError,
+  stopJob,
+} from "../../lib/jobs";
 import { grpoEquations } from "../../lib/equations";
 import { formatCheckpointTimestamp } from "../../lib/time";
 import { useScrollSpy } from "../../lib/useScrollSpy";
@@ -149,13 +157,73 @@ export default function RLPage() {
   const [history, setHistory] = useState<UpdatePoint[]>([]);
   const [evals, setEvals] = useState<EvalResult[]>([]);
   const [savedPath, setSavedPath] = useState<string | null>(null);
+  // A job of another kind (pre-training or SFT) that holds the machine.
+  const [otherJob, setOtherJob] = useState<CurrentJob | null>(null);
+  // Set while restoring a session after a reload, so restoring the round
+  // settings doesn't throw away the held-out results measured under them.
+  const restoringRef = useRef(false);
 
   const { activeSection, setActiveSection } = useScrollSpy(rlSections);
 
   // Scores taken under other settings are not comparable, so drop them.
   useEffect(() => {
+    if (restoringRef.current) return;
     setEvals([]);
   }, [digits, temperature, maxNew]);
+
+  // On every visit, find the loaded session if there is one and rebuild the
+  // page from its history, so a reload carries on where it left off.
+  useEffect(() => {
+    if (isDemo) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const current = await fetchCurrentJob();
+        if (cancelled || !current) return;
+        if (current.kind !== "rl") {
+          if (current.active) setOtherJob(current);
+          return;
+        }
+        const snapshot = await fetchJson<Record<string, any>>(`/api/rl/sessions/${current.job_id}/snapshot`);
+        if (cancelled) return;
+        const load = snapshot.settings?.load ?? {};
+        const round = snapshot.settings?.round ?? {};
+        restoringRef.current = true;
+        if (load.checkpoint_id) setSelectedCheckpoint(load.checkpoint_id);
+        if (load.learning_rate) setLearningRate(load.learning_rate);
+        setBeta(round.beta ?? load.beta ?? 0.02);
+        if (round.digits) setDigits(round.digits);
+        if (round.group) setGroup(round.group);
+        if (round.problems) setProblems(round.problems);
+        if (round.temperature !== undefined) setTemperature(round.temperature);
+        if (round.max_new_tokens) setMaxNew(round.max_new_tokens);
+        setSession(snapshot.session);
+        setHistory(snapshot.updates ?? []);
+        setLatest(snapshot.latest_round ?? null);
+        setSavedPath(snapshot.saved_path ?? null);
+        // Only results measured under the restored settings are comparable.
+        const matching = ((snapshot.evals ?? []) as Array<EvalResult & { settings?: Record<string, any> }>).filter(
+          (e) =>
+            !e.settings ||
+            ((round.digits ?? digits) === e.settings.digits &&
+              (round.temperature ?? temperature) === e.settings.temperature &&
+              (round.max_new_tokens ?? maxNew) === e.settings.max_new_tokens)
+        );
+        const latestPerKind = new Map<string, EvalResult>();
+        matching.forEach((e) => latestPerKind.set(`${e.which}-${e.held_out}`, e));
+        setEvals(Array.from(latestPerKind.values()));
+        setTimeout(() => {
+          restoringRef.current = false;
+        }, 0);
+      } catch {
+        // Nothing to restore.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDemo]);
 
   useEffect(() => {
     fetchJson<{ checkpoints: Checkpoint[] }>("/api/checkpoints")
@@ -180,12 +248,23 @@ export default function RLPage() {
       body: JSON.stringify(body),
     });
 
-  const readError = (err: unknown) => {
-    const message = (err as Error).message;
+  const readError = readApiError;
+
+  // Unload the session: frees both copies of the model on the server.
+  const unloadModel = async () => {
+    if (!session) return;
+    setBusy(true);
     try {
-      return JSON.parse(message).detail ?? message;
-    } catch {
-      return message;
+      await stopJob(session.session_id);
+    } catch (err) {
+      setError(readError(err));
+    } finally {
+      setSession(null);
+      setLatest(null);
+      setHistory([]);
+      setEvals([]);
+      setSavedPath(null);
+      setBusy(false);
     }
   };
 
@@ -204,9 +283,13 @@ export default function RLPage() {
         learning_rate: learningRate,
         beta,
       });
+      setOtherJob(null);
       setSession(data);
     } catch (err) {
       setError(readError(err));
+      fetchCurrentJob()
+        .then((current) => setOtherJob(current && current.kind !== "rl" && current.active ? current : null))
+        .catch(() => {});
     } finally {
       setLoading(false);
     }
@@ -392,7 +475,7 @@ export default function RLPage() {
               <select
                 value={selectedCheckpoint}
                 onChange={(event) => setSelectedCheckpoint(event.target.value)}
-                disabled={busy || loading}
+                disabled={busy || loading || Boolean(session)}
               >
                 <option value="">Select checkpoint</option>
                 {sortedCheckpoints.map((ckpt) => (
@@ -407,17 +490,37 @@ export default function RLPage() {
                   </option>
                 ))}
               </select>
-              <button
-                className="primary"
-                onClick={loadModel}
-                disabled={isDemo || !selectedCheckpoint || loading || busy}
-              >
-                {loading ? "Loading..." : session ? "Reload" : "Load"}
-              </button>
+              {session ? (
+                <button
+                  className="secondary"
+                  onClick={unloadModel}
+                  disabled={isDemo || busy}
+                  title="Stop this session and free its model, so you can load another or start other training"
+                >
+                  Stop / Unload
+                </button>
+              ) : (
+                <button
+                  className="primary"
+                  onClick={loadModel}
+                  disabled={isDemo || !selectedCheckpoint || loading || busy || Boolean(otherJob)}
+                >
+                  {loading ? "Loading..." : "Load"}
+                </button>
+              )}
             </div>
             {isDemo && (
               <p className="badge demo-badge">
                 Demo mode: RL training disabled.
+              </p>
+            )}
+            {!session && otherJob && (
+              <p className="run-note">
+                {JOB_KIND_LABELS[otherJob.kind]} is using the machine ({describeJobProgress(otherJob)}). Stop it on{" "}
+                <Link href={otherJob.page} className="text-link">
+                  its page
+                </Link>{" "}
+                before loading a model here.
               </p>
             )}
             {error && (
@@ -524,6 +627,7 @@ export default function RLPage() {
                 <select
                   value={learningRate}
                   onChange={(e) => setLearningRate(Number(e.target.value))}
+                  disabled={Boolean(session)}
                 >
                   <option value={1e-5}>1e-5</option>
                   <option value={3e-5}>3e-5 (default)</option>

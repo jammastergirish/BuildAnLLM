@@ -5,10 +5,21 @@ import PretrainPage from "../../app/pretrain/page";
 import { fetchJson } from "../../lib/api";
 import { useDemoMode } from "../../lib/demo";
 
-// Tests can set sse.lastEvent to feed the page a server-sent event.
-const sse = vi.hoisted(() => ({ lastEvent: null as null | { type: string; payload: unknown } }));
-vi.mock("../../lib/useSse", () => ({
-  useSse: () => ({ lastEvent: sse.lastEvent, error: null }),
+// Tests call stream.send(type, payload) to feed the page a server-sent event,
+// and see which job's stream the page is following in stream.path.
+const stream = vi.hoisted(() => ({
+  handler: null as null | ((type: string, payload: unknown) => void),
+  path: undefined as string | undefined,
+  send(type: string, payload: unknown) {
+    this.handler?.(type, payload);
+  },
+}));
+vi.mock("../../lib/useJobStream", () => ({
+  useJobStream: (path: string | undefined, onEvent: (type: string, payload: unknown) => void) => {
+    stream.handler = onEvent;
+    stream.path = path;
+    return { status: "connected" };
+  },
 }));
 
 vi.mock("../../lib/useScrollSpy", () => ({
@@ -103,28 +114,114 @@ describe("PretrainPage", () => {
       if (path === "/api/docs/model-code") return { snippets: [] };
       return {};
     });
-    const { rerender } = render(<PretrainPage />);
+    render(<PretrainPage />);
     expect(screen.getByRole("link", { name: "Samples" })).toBeInTheDocument();
 
     const sample = (iter: number, elapsed: number, text: string) => ({
-      type: "sample",
-      payload: { iter, elapsed_time: elapsed, on_demand: false, prompt: "It was", text },
+      iter,
+      elapsed_time: elapsed,
+      on_demand: false,
+      prompt: "It was",
+      text,
     });
     act(() => {
-      sse.lastEvent = sample(0, 0, " zqx qq");
+      stream.send("sample", sample(0, 0, " zqx qq"));
     });
-    rerender(<PretrainPage />);
     act(() => {
-      sse.lastEvent = sample(1000, 185, " a cold day");
+      stream.send("sample", sample(1000, 185, " a cold day"));
     });
-    rerender(<PretrainPage />);
 
     expect(await screen.findByText("step 1,000 · 3 min 5 s")).toBeInTheDocument();
     expect(screen.getByText("2 of 2")).toBeInTheDocument();
     const slider = screen.getByRole("slider", { name: "Move through training" });
     fireEvent.change(slider, { target: { value: "0" } });
     expect(screen.getByText("step 0 · before training")).toBeInTheDocument();
-    sse.lastEvent = null;
+  });
+
+  it("reattaches to a running job after a reload, with its whole history and settings", async () => {
+    const runningJob = {
+      job_id: "job-9",
+      kind: "pretrain",
+      status: "running",
+      iter: 9000,
+      max_iters: 30000,
+      created_at: 1,
+      active: true,
+      page: "/pretrain",
+    };
+    fetchJsonMock.mockImplementation(async (path) => {
+      if (path === "/api/pretrain/data-sources") return defaultDataSources;
+      if (path === "/api/docs/model-code") return { snippets: [] };
+      if (path === "/api/jobs/current") return { job: runningJob };
+      return {};
+    });
+    render(<PretrainPage />);
+
+    // The page finds the job and follows its stream.
+    await waitFor(() => expect(stream.path).toBe("/api/pretrain/jobs/job-9/events"));
+
+    act(() => {
+      stream.send("snapshot", {
+        job: runningJob,
+        settings: {
+          model_config: { d_model: 128, n_layers: 3 },
+          tokenizer_type: "character",
+          training: { batch_size: 16, learning_rate: 0.0005 },
+          training_text_paths: ["test.txt"],
+          sampling: { prompt: "Once upon a time", interval: 500, max_new_tokens: 80 },
+          use_einops: true,
+          auto_start: true,
+        },
+        metrics: [{ iter: 1, loss: 10 }, { iter: 8000, loss: 1.2 }],
+        last_metrics: { iter: 9000, loss: 1.1, elapsed_time: 600, eta_seconds: 1400 },
+        evals: [{ iter: 5000, train_loss: 1.5, val_loss: 1.6 }],
+        samples: [
+          { iter: 0, elapsed_time: 0, on_demand: false, prompt: "Once upon a time", text: " qz" },
+          { iter: 500, elapsed_time: 30, on_demand: false, prompt: "Once upon a time", text: " the" },
+          { iter: 9000, elapsed_time: 600, on_demand: false, prompt: "Once upon a time", text: " a king" },
+        ],
+        logs: ["line 1", "line 2"],
+      });
+    });
+
+    // Every sample, back to step 0, on the timeline.
+    expect(screen.getByText("3 of 3")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("slider", { name: "Move through training" }), { target: { value: "0" } });
+    expect(screen.getByText("step 0 · before training")).toBeInTheDocument();
+
+    // The form shows the run's settings, and is locked.
+    expect(screen.getByLabelText("Prompt")).toHaveValue("Once upon a time");
+    expect(screen.getByLabelText("Prompt")).toBeDisabled();
+    expect(screen.getByText(/These settings are locked/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "character" })).toBeDisabled();
+
+    // Progress and controls resume.
+    expect(screen.getByText("9000 / 30000")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pause" })).toBeEnabled();
+  });
+
+  it("explains a refused start and blocks starting while another kind of job runs", async () => {
+    const sftJob = {
+      job_id: "sft-1",
+      kind: "finetune",
+      status: "running",
+      iter: 120,
+      max_iters: 600,
+      created_at: 1,
+      active: true,
+      page: "/finetune",
+    };
+    fetchJsonMock.mockImplementation(async (path) => {
+      if (path === "/api/pretrain/data-sources") return defaultDataSources;
+      if (path === "/api/docs/model-code") return { snippets: [] };
+      if (path === "/api/jobs/current") return { job: sftJob };
+      return {};
+    });
+    render(<PretrainPage />);
+    expect(
+      await screen.findByText(/Supervised fine-tuning is using the machine \(Training: step 120 of 600\)/)
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start Training" })).toBeDisabled();
   });
 
   it("switches tokenizer when preset changes", () => {

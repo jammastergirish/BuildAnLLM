@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -14,6 +13,7 @@ from fastapi.responses import StreamingResponse
 from backend.app.core.demo import block_if_demo
 from backend.app.core.jobs import SampleSettings, TrainingJob
 from backend.app.core.state import job_registry
+from backend.app.core.streams import claim_or_409, ensure_no_active_job, job_event_stream, stop_job
 from backend.app.schemas.training import AttentionRequest, InspectRequest, JobStatusResponse, JobStepRequest, PretrainJobPayload
 from backend.app.services.model_config import build_model_config, count_parameters
 from backend.app.services.training_inspect import build_attention_map, build_pretrain_inspect
@@ -68,6 +68,8 @@ async def create_job(
     training_file: Optional[UploadFile] = File(default=None),
 ) -> JobStatusResponse:
     parsed = _parse_payload(payload)
+    # Refuse before doing any work if another job holds the machine.
+    ensure_no_active_job()
     text = _read_training_text(training_file, parsed.training_text_paths)
 
     cfg = build_model_config(parsed.model_config_data)
@@ -120,6 +122,19 @@ async def create_job(
             interval=parsed.sampling.interval,
             max_new_tokens=parsed.sampling.max_new_tokens,
         )
+    # What a reloaded page shows as the run's settings.
+    job.settings = {
+        **parsed.model_dump(by_alias=True),
+        "uploaded_file": training_file.filename if training_file is not None else None,
+    }
+    job.output_dir = str(save_dir)
+    job.on_shutdown.append(lambda: job_registry.remove(job_id))
+    try:
+        claim_or_409(job)
+    except HTTPException:
+        if save_dir.exists() and not any(save_dir.iterdir()):
+            save_dir.rmdir()
+        raise
     job_registry.add(job)
     job.start(paused=not parsed.auto_start)
 
@@ -172,7 +187,9 @@ async def step_job(job_id: str, request: JobStepRequest) -> dict:
     job = job_registry.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    if job.step >= job.trainer.max_iters:
+    if job.trainer is None:
+        raise HTTPException(status_code=400, detail="Job was stopped")
+    if job.step >= job.max_iters:
         raise HTTPException(status_code=400, detail="Job already completed")
     return {"metrics": job.step_once(include_batch=request.include_batch)}
 
@@ -231,12 +248,21 @@ async def resume_job(job_id: str) -> dict:
 
 
 @router.post("/jobs/{job_id}/cancel", dependencies=[Depends(block_if_demo)])
-async def cancel_job(job_id: str) -> dict:
+def cancel_job(job_id: str) -> dict:
+    """Stop the job for good: end its training thread and free its model."""
     job = job_registry.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    job.cancel()
-    return job._status_payload()
+    return stop_job(job)
+
+
+@router.get("/jobs/{job_id}/snapshot", dependencies=[Depends(block_if_demo)])
+def job_snapshot(job_id: str) -> dict:
+    """Everything so far: settings, loss curve, evaluations, samples and logs."""
+    job = job_registry.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job.snapshot()
 
 
 @router.get("/jobs/{job_id}/events", dependencies=[Depends(block_if_demo)])
@@ -244,27 +270,7 @@ async def stream_events(job_id: str) -> StreamingResponse:
     job = job_registry.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-
-    def event_stream():
-        yield _format_sse("status", job._status_payload())
-        while True:
-            event = job.events.get(timeout=1.0)
-            if event:
-                yield _format_sse(event.event, event.data)
-                if event.event in {"done", "error"}:
-                    break
-            else:
-                if job.status in {"completed", "error", "canceled"}:
-                    yield _format_sse("done", job._status_payload())
-                    break
-                yield ": ping\n\n"
-
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
-
-
-def _format_sse(event: str, data: dict) -> str:
-    payload = json.dumps(data)
-    return f"event: {event}\ndata: {payload}\n\n"
+    return StreamingResponse(job_event_stream(job), media_type="text/event-stream")
 
 
 # Define available pretraining data sources with metadata

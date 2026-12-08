@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from backend.app.core.demo import block_if_demo
+from backend.app.core.jobs import free_device_memory
 from backend.app.core.state import inference_registry
 from backend.app.schemas.inference import DiagnosticsRequest, GenerateRequest, InferenceSessionRequest
 from backend.app.services.checkpoints import resolve_checkpoint_path
@@ -40,6 +41,12 @@ async def create_session(request: InferenceSessionRequest) -> dict:
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Keep one model loaded for inference: each checkpoint picked on the page
+    # used to stay in memory for as long as the server ran.
+    for old_id in list(inference_registry.list()):
+        inference_registry.remove(old_id)
+    free_device_memory()
 
     session_id = uuid4().hex
     session = _build_session(session_id, model, tokenizer, cfg, checkpoint)

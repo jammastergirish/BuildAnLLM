@@ -14,6 +14,7 @@ import { formatCheckpointTimestamp } from "../../lib/time";
 import MarkdownBlock from "../../components/MarkdownBlock";
 import { inferenceEquations } from "../../lib/equations";
 import { useDemoMode } from "../../lib/demo";
+import { readApiError } from "../../lib/jobs";
 
 type SessionInfo = {
   session_id: string;
@@ -42,6 +43,9 @@ export default function InferencePage() {
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [selectedCheckpoint, setSelectedCheckpoint] = useState<string>("");
   const [session, setSession] = useState<SessionInfo | null>(null);
+  // Loading the selected checkpoint into memory, and why it failed if it did.
+  const [isLoadingSession, setIsLoadingSession] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
   const [maxNewTokens, setMaxNewTokens] = useState(200);
   const [temperature, setTemperature] = useState(0.8);
@@ -100,31 +104,47 @@ export default function InferencePage() {
     loadSession();
   }, [selectedCheckpoint, isDemo, demoReady]);
 
+  // The checkpoint most recently asked for, so a slow load can't overwrite a newer one.
+  const requestedRef = useRef<string>("");
+  useEffect(() => {
+    requestedRef.current = selectedCheckpoint;
+  }, [selectedCheckpoint]);
+
   const loadSession = async () => {
     if (isDemo) {
       return;
     }
     setError(null);
+    setLoadError(null);
     streamAbortRef.current?.abort();
     streamAbortRef.current = null;
     setIsGenerating(false);
+    // Drop the previous model straight away, so Generate can't run on it
+    // while the new one loads.
+    setSession(null);
+    setGeneratedText("");
+    setDiagnostics(null);
+    setAttentionMatrix([]);
+    setLayerNorms([]);
+    setLogitLens([]);
+    setIsLoadingSession(true);
+    const requested = selectedCheckpoint;
     try {
-      if (!selectedCheckpoint) {
+      if (!requested) {
         throw new Error("Select a checkpoint first.");
       }
       const data = await fetchJson<SessionInfo>("/api/inference/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ checkpoint_id: selectedCheckpoint }),
+        body: JSON.stringify({ checkpoint_id: requested }),
       });
+      if (requestedRef.current !== requested) return; // another checkpoint was picked meanwhile
       setSession(data);
-      setGeneratedText("");
-      setDiagnostics(null);
-      setAttentionMatrix([]);
-      setLayerNorms([]);
-      setLogitLens([]);
     } catch (err) {
-      setError((err as Error).message);
+      if (requestedRef.current !== requested) return;
+      setLoadError(readApiError(err));
+    } finally {
+      if (requestedRef.current === requested) setIsLoadingSession(false);
     }
   };
 
@@ -344,7 +364,23 @@ export default function InferencePage() {
                 </option>
               ))}
             </select>
+            {selectedCheckpoint && !isDemo && (
+              <button type="button" className="secondary" onClick={loadSession} disabled={isLoadingSession}>
+                {isLoadingSession ? "Loading..." : loadError ? "Try again" : "Reload"}
+              </button>
+            )}
           </div>
+
+          {isLoadingSession && (
+            <p className="run-note" role="status">
+              Loading the checkpoint into memory…
+            </p>
+          )}
+          {loadError && !isLoadingSession && (
+            <p className="run-note is-warning" role="alert">
+              Couldn&apos;t load this checkpoint: {loadError}
+            </p>
+          )}
 
           {session && (
             <ModelConfigSummary
@@ -404,7 +440,7 @@ export default function InferencePage() {
             <button
               className="primary"
               onClick={generate}
-              disabled={!session || isGenerating || isDemo || prompt.trim() === ""}
+              disabled={!session || isLoadingSession || isGenerating || isDemo || prompt.trim() === ""}
             >
               {isGenerating ? "Generating..." : "Generate"}
             </button>
@@ -547,6 +583,8 @@ export default function InferencePage() {
                   : prompt.trim() === ""
                   ? "Type a prompt to see the model's internals."
                   : "Diagnostics update automatically when you change the prompt."
+                : isLoadingSession
+                ? "Loading the checkpoint…"
                 : "Load a checkpoint to view diagnostics."}
             </p>
           )}

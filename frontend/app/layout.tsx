@@ -3,6 +3,7 @@ import "./globals.css";
 import type { ReactNode } from "react";
 import { IBM_Plex_Mono, IBM_Plex_Sans } from "next/font/google";
 import DemoBanner from "../components/DemoBanner";
+import JobIndicator from "../components/JobIndicator";
 import Nav from "../components/Nav";
 import PlausibleAnalytics from "../components/PlausibleAnalytics";
 
@@ -31,9 +32,12 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       <body>
         <PlausibleAnalytics />
         <header className="site-header">
-          <div className="brand">
-            Build an LLM
-            <span>From equations to execution</span>
+          <div className="header-left">
+            <div className="brand">
+              Build an LLM
+              <span>From equations to execution</span>
+            </div>
+            <JobIndicator />
           </div>
           <DemoBanner />
           <Nav />

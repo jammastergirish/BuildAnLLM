@@ -17,7 +17,16 @@ import TrainingControls from "../../components/TrainingControls";
 import GradientChart from "../../components/GradientChart";
 import LossLandscape3D from "../../components/LossLandscape3D";
 import { fetchJson, makeFormData, CodeSnippet, JobStatus } from "../../lib/api";
-import { useSse } from "../../lib/useSse";
+import { useJobStream } from "../../lib/useJobStream";
+import {
+  CurrentJob,
+  JOB_KIND_LABELS,
+  appendThinned,
+  describeJobProgress,
+  fetchCurrentJob,
+  readApiError,
+  stopJob,
+} from "../../lib/jobs";
 import { useScrollSpy } from "../../lib/useScrollSpy";
 import { formatDuration, formatTimestamp } from "../../lib/time";
 import { useDemoMode } from "../../lib/demo";
@@ -39,6 +48,9 @@ const presetTokenizerMap: Record<string, string> = {
   deepseek: "sentencepiece",
   mixtral: "sentencepiece",
 };
+
+// The log panel shows the newest lines only, so a long run can't fill the page.
+const MAX_LOG_LINES = 300;
 
 const pretrainSections = [
   { id: "training-data", label: "Training Data" },
@@ -121,6 +133,13 @@ export default function PretrainPage() {
     save_interval: 1000,
   });
   const [job, setJob] = useState<JobStatus | null>(null);
+  // Where the run saves checkpoints, and its final checkpoint once complete.
+  const [runOutput, setRunOutput] = useState<{ output_dir?: string | null; final_checkpoint?: string | null } | null>(null);
+  // A job of another kind (SFT or RL) that holds the machine.
+  const [otherJob, setOtherJob] = useState<CurrentJob | null>(null);
+  // The run's texts, by file, until the list of sources has loaded.
+  const [runTextPaths, setRunTextPaths] = useState<string[] | null>(null);
+  const [runUploadedFile, setRunUploadedFile] = useState<string | null>(null);
   const [metrics, setMetrics] = useState<MetricsPayload | null>(null);
   const [metricsHistory, setMetricsHistory] = useState<MetricsPayload[]>([]);
   const [activeLayerGrads, setActiveLayerGrads] = useState<{ layer: string; norm: number }[]>([]);
@@ -179,85 +198,138 @@ export default function PretrainPage() {
   };
 
   const ssePath = job ? `/api/pretrain/jobs/${job.job_id}/events` : undefined;
-  const { lastEvent, error: sseError } = useSse(ssePath, Boolean(job));
   const withTimestamp = (message: string) => `[${formatTimestamp()}] ${message}`;
   const { activeSection, setActiveSection } = useScrollSpy(pretrainSections);
 
-  useEffect(() => {
-    if (!lastEvent) {
+  // Show the form as the run was actually set up, so what's on screen is
+  // what's training.
+  const applyRunSettings = (settings: Record<string, any> | null | undefined) => {
+    if (!settings || !settings.model_config) return;
+    setModelConfig((prev) => ({ ...prev, ...settings.model_config }));
+    setActivePreset(null);
+    setModelSize(null);
+    if (typeof settings.use_einops === "boolean") setUseEinops(settings.use_einops);
+    if (settings.tokenizer_type) setTokenizerType(settings.tokenizer_type);
+    if (settings.training) setTrainingParams((prev) => ({ ...prev, ...settings.training }));
+    if (typeof settings.auto_start === "boolean") setAutoStart(settings.auto_start);
+    setSampleSettings(settings.sampling ?? { ...defaultSampleSettings, interval: 0 });
+    setRunTextPaths(settings.training_text_paths ?? []);
+    setRunUploadedFile(settings.uploaded_file ?? null);
+  };
+
+  // Rebuild the page from a job's whole history (sent first on every
+  // connection, so this also restores the page after a reload or a drop).
+  const applySnapshot = (snapshot: Record<string, any>) => {
+    const summary = snapshot.job ?? {};
+    setJob((prev) => ({ ...(prev ?? {}), ...summary }) as JobStatus);
+    setRunOutput({ output_dir: summary.output_dir, final_checkpoint: summary.final_checkpoint });
+    const points = (snapshot.metrics ?? []) as MetricsPayload[];
+    setMetricsHistory(points);
+    setMetrics(snapshot.last_metrics ?? null);
+    setActiveLayerGrads(snapshot.last_metrics?.layer_grads ?? []);
+    setTrajectoryHistory(
+      points
+        .filter((p) => p.trajectory)
+        .map((p) => ({ ...p.trajectory!, iter: p.iter ?? 0, loss: p.loss }))
+        .slice(-500)
+    );
+    setEvalHistory(snapshot.evals ?? []);
+    setSamples(snapshot.samples ?? []);
+    setLogs(((snapshot.logs ?? []) as string[]).slice().reverse().slice(0, MAX_LOG_LINES));
+    applyRunSettings(snapshot.settings);
+  };
+
+  const handleJobEvent = (type: string, payload: any) => {
+    if (type === "snapshot") {
+      applySnapshot(payload);
       return;
     }
-    if (lastEvent.type === "status") {
-      const payload = lastEvent.payload as JobStatus;
+    if (type === "status") {
       setJob((prev) => (prev ? { ...prev, ...payload } : payload));
     }
-    if (lastEvent.type === "metrics") {
-      const payload = lastEvent.payload as MetricsPayload;
-      setMetrics(payload);
-      setMetricsHistory((prev) => [...prev, payload]);
-      
-      if (payload.layer_grads) {
-        setActiveLayerGrads(payload.layer_grads);
+    if (type === "metrics") {
+      const point = payload as MetricsPayload;
+      setMetrics(point);
+      // Keep the curve light: no per-layer gradients in the history, at most
+      // a couple of thousand points, and nothing the snapshot already had.
+      const { layer_grads: _grads, ...curvePoint } = point;
+      setMetricsHistory((prev) => {
+        const last = prev[prev.length - 1]?.iter ?? 0;
+        return (point.iter ?? 0) > last ? appendThinned(prev, curvePoint) : prev;
+      });
+      if (point.layer_grads) {
+        setActiveLayerGrads(point.layer_grads);
       }
-      
-      if (payload.trajectory) {
-        setTrajectoryHistory((prev) => [
-            ...prev, 
-            { ...payload.trajectory!, iter: payload.iter ?? 0, loss: payload.loss }
-        ].slice(-500)); // Keep last 500 points
+      if (point.trajectory) {
+        setTrajectoryHistory((prev) =>
+          [...prev, { ...point.trajectory!, iter: point.iter ?? 0, loss: point.loss }].slice(-500)
+        );
       }
-
       setJob((prev) =>
         prev
           ? {
               ...prev,
-              iter: payload.iter ?? prev.iter,
-              max_iters: payload.max_iters ?? prev.max_iters,
+              iter: point.iter ?? prev.iter,
+              max_iters: point.max_iters ?? prev.max_iters,
             }
           : prev
       );
     }
-    if (lastEvent.type === "eval") {
-      const payload = lastEvent.payload as Record<string, number>;
+    if (type === "eval") {
       setEvalHistory((prev) => [...prev.slice(-199), payload]);
-    }
-    if (lastEvent.type === "checkpoint") {
-      const payload = lastEvent.payload as { iter: number };
-      setLogs((prev) => [withTimestamp(`Checkpoint saved at ${payload.iter}`), ...prev].slice(0, 200));
-    }
-    if (lastEvent.type === "eval") {
-      const payload = lastEvent.payload as { iter?: number; train_loss?: number; val_loss?: number };
       const iter = payload.iter ?? "?";
       const train = payload.train_loss?.toFixed?.(4) ?? "-";
       const val = payload.val_loss?.toFixed?.(4) ?? "-";
-      setLogs((prev) => [withTimestamp(`Eval @ ${iter}: train ${train}, val ${val}`), ...prev].slice(0, 200));
+      setLogs((prev) => [withTimestamp(`Eval @ ${iter}: train ${train}, val ${val}`), ...prev].slice(0, MAX_LOG_LINES));
     }
-    if (lastEvent.type === "log") {
-      const payload = lastEvent.payload as { message?: string };
-      const message = payload?.message;
-      if (message) {
-        setLogs((prev) => [withTimestamp(message), ...prev].slice(0, 200));
-      }
+    if (type === "checkpoint") {
+      setLogs((prev) => [withTimestamp(`Checkpoint saved at ${payload.iter}`), ...prev].slice(0, MAX_LOG_LINES));
     }
-    if (lastEvent.type === "sample") {
-      const payload = lastEvent.payload as SamplePayload;
-      setSamples((prev) => [...prev, payload]);
+    if (type === "log" && payload?.message) {
+      setLogs((prev) => [withTimestamp(payload.message), ...prev].slice(0, MAX_LOG_LINES));
     }
-    if (lastEvent.type === "done") {
-      const payload = lastEvent.payload as JobStatus;
+    if (type === "sample") {
+      setSamples((prev) => [...prev, payload as SamplePayload]);
+    }
+    if (type === "done") {
       setJob((prev) => (prev ? { ...prev, ...payload } : payload));
+      setRunOutput({ output_dir: payload.output_dir, final_checkpoint: payload.final_checkpoint });
     }
-    if (lastEvent.type === "error") {
-      const payload = lastEvent.payload as { message?: string };
+    if (type === "error") {
       setError(payload?.message || "Training error");
     }
-  }, [lastEvent]);
+  };
 
+  const { status: streamStatus } = useJobStream(ssePath, handleJobEvent);
+
+  // On every visit (first load, reload, coming back from another tab), find
+  // the run if there is one. A pre-training run reattaches; a run of another
+  // kind blocks starting a new one here.
   useEffect(() => {
-    if (sseError) {
-      setError(sseError);
-    }
-  }, [sseError]);
+    if (isDemo) return;
+    let cancelled = false;
+    fetchCurrentJob()
+      .then((current) => {
+        if (cancelled || !current) return;
+        if (current.kind === "pretrain") {
+          setJob(current as unknown as JobStatus);
+          setRunOutput({ output_dir: current.output_dir, final_checkpoint: current.final_checkpoint });
+        } else if (current.active) {
+          setOtherJob(current);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isDemo]);
+
+  // Tick the selected sources to match the run once both are known.
+  useEffect(() => {
+    if (!runTextPaths || dataSources.length === 0) return;
+    const names = dataSources.filter((source) => runTextPaths.includes(source.filename)).map((source) => source.name);
+    setSelectedDataSources(new Set(names));
+  }, [runTextPaths, dataSources]);
 
 
   // Ask the backend to build this model and count it, so the figure always
@@ -371,7 +443,7 @@ export default function PretrainPage() {
       .then((data) => {
         setDataSources(data.sources);
       })
-      .catch((err) => setError((err as Error).message));
+      .catch((err) => setError(readApiError(err)));
   }, []);
 
   const markConfigManual = () => {
@@ -422,7 +494,7 @@ export default function PretrainPage() {
       });
       setSnippets(data.snippets);
     } catch (err) {
-      setError((err as Error).message);
+      setError(readApiError(err));
     }
   };
 
@@ -476,6 +548,8 @@ export default function PretrainPage() {
         method: "POST",
         body: form,
       });
+      setOtherJob(null);
+      setRunOutput(null);
       setJob(data);
       setSamples([]);
       setMetrics(null);
@@ -487,7 +561,10 @@ export default function PretrainPage() {
       setActiveLayerGrads([]);
       setTrajectoryHistory([]);
     } catch (err) {
-      setError((err as Error).message);
+      setError(readApiError(err));
+      fetchCurrentJob()
+        .then((current) => setOtherJob(current && current.kind !== "pretrain" && current.active ? current : null))
+        .catch(() => {});
     } finally {
       setIsCreating(false);
     }
@@ -503,7 +580,7 @@ export default function PretrainPage() {
         body: JSON.stringify({ include_batch: false }),
       });
     } catch (err) {
-      setError((err as Error).message);
+      setError(readApiError(err));
     }
   };
 
@@ -525,7 +602,7 @@ export default function PretrainPage() {
       // The sample also arrives as an event, which adds it to the list.
       await fetchJson(`/api/pretrain/jobs/${job.job_id}/sample`, { method: "POST" });
     } catch (err) {
-      setError((err as Error).message);
+      setError(readApiError(err));
     } finally {
       setIsSampling(false);
     }
@@ -544,17 +621,21 @@ export default function PretrainPage() {
   };
 
   const resetJob = async () => {
-    // Cancel the job if it exists and is running/paused
-    if (job && !["completed", "error", "canceled"].includes(job.status)) {
+    // Stop the run on the server (ending its training thread and freeing the
+    // model), or clear a finished run so it is no longer shown.
+    if (job) {
       try {
-        await fetchJson(`/api/pretrain/jobs/${job.job_id}/cancel`, { method: "POST" });
+        await stopJob(job.job_id);
       } catch {
-        // Ignore cancel errors - we're resetting anyway
+        // Ignore stop errors - we're resetting anyway
       }
     }
 
     // Reset all training state
     setJob(null);
+    setRunOutput(null);
+    setRunTextPaths(null);
+    setRunUploadedFile(null);
     setSamples([]);
     setMetrics(null);
     setMetricsHistory([]);
@@ -596,7 +677,7 @@ export default function PretrainPage() {
       setInspectData(data);
       setAttention([]);
     } catch (err) {
-      setError((err as Error).message);
+      setError(readApiError(err));
     }
   };
 
@@ -622,7 +703,7 @@ export default function PretrainPage() {
       );
       setAttention(data.attention);
     } catch (err) {
-      setError((err as Error).message);
+      setError(readApiError(err));
     }
   };
 
@@ -655,7 +736,7 @@ export default function PretrainPage() {
     if (!job || job.status !== "running") {
       return;
     }
-    if (!lastEvent || lastEvent.type !== "metrics") {
+    if (!metrics) {
       return;
     }
     const now = Date.now();
@@ -664,7 +745,7 @@ export default function PretrainPage() {
     }
     inspectThrottleRef.current = now;
     refreshInspect(0, true);
-  }, [lastEvent, job]);
+  }, [metrics, job]);
 
   useEffect(() => {
     if (!job || isRunning || !inspectData) {
@@ -683,6 +764,19 @@ export default function PretrainPage() {
         ariaLabel="Pretraining sections"
       />
       <div className="page-content">
+      {job && (
+        <p className="run-note">
+          These settings are locked: they show what this run is training with. Press Stop / Reset in Train
+          to change them.
+          {runUploadedFile && (
+            <>
+              {" "}
+              The run also uses an uploaded text ({runUploadedFile}), which isn&apos;t listed below.
+            </>
+          )}
+        </p>
+      )}
+      <fieldset className="settings-lock" disabled={Boolean(job)}>
       <section id="training-data" className="section scroll-section">
         <div className="section-title">
           <h2>Training Data</h2>
@@ -1505,6 +1599,8 @@ export default function PretrainPage() {
 
       </section>
 
+      </fieldset>
+
       <section id="understand-model" className="section scroll-section">
         <div className="section-title">
           <h2>Understand</h2>
@@ -1549,11 +1645,17 @@ export default function PretrainPage() {
           isRunning={isRunning}
           isPaused={isPaused}
           isCreating={isCreating}
-          disabled={isDemo || (!selectedDataSources.size && !includedUploadedFiles.size)}
+          disabled={
+            isDemo ||
+            (!job && Boolean(otherJob)) ||
+            (!job && !selectedDataSources.size && !includedUploadedFiles.size)
+          }
           disabledReason={
             isDemo
               ? "Demo mode: pre-training disabled."
-              : !selectedDataSources.size && !includedUploadedFiles.size
+              : !job && otherJob
+              ? `${JOB_KIND_LABELS[otherJob.kind]} is using the machine (${describeJobProgress(otherJob)}). Stop it on its page before starting pre-training.`
+              : !job && !selectedDataSources.size && !includedUploadedFiles.size
               ? "Select at least one data source in Training Data above."
               : undefined
           }
@@ -1564,6 +1666,23 @@ export default function PretrainPage() {
           onStep={stepJob}
           onReset={resetJob}
         />
+        {streamStatus === "reconnecting" && (
+          <p className="run-note is-warning">Lost the connection to the server. Reconnecting…</p>
+        )}
+        {job?.status === "completed" && (
+          <p className="run-note">
+            Training complete.{" "}
+            {runOutput?.final_checkpoint
+              ? `The final checkpoint is saved to ${runOutput.final_checkpoint}.`
+              : runOutput?.output_dir
+              ? `Checkpoints are saved in ${runOutput.output_dir}.`
+              : ""}{" "}
+            Press Stop / Reset to set up a new run.
+          </p>
+        )}
+        {job?.status === "error" && (
+          <p className="run-note is-warning">Training stopped with an error. Press Stop / Reset to start again.</p>
+        )}
 
       </section>
 

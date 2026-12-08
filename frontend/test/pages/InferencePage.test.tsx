@@ -206,3 +206,57 @@ describe("InferencePage", () => {
     expect(screen.getByText("Demo mode: inference disabled.")).toBeInTheDocument();
   });
 });
+
+describe("InferencePage checkpoint loading", () => {
+  beforeEach(() => {
+    fetchJsonMock.mockReset();
+    useDemoModeMock.mockReturnValue(false);
+  });
+
+  it("shows that the checkpoint is loading and keeps Generate off until it has", async () => {
+    let finishLoad: (value: unknown) => void = () => {};
+    fetchJsonMock.mockImplementation((path) => {
+      if (path === "/api/checkpoints") {
+        return Promise.resolve({ checkpoints: [{ id: "ckpt-1", name: "checkpoint_1.pt", mtime: 100 }] });
+      }
+      if (path === "/api/inference/sessions") {
+        return new Promise((resolve) => {
+          finishLoad = resolve;
+        });
+      }
+      if (path === "/api/docs/inference-code") return Promise.resolve({ snippets: [] });
+      return Promise.resolve({});
+    });
+    render(<InferencePage />);
+    fireEvent.change(screen.getByPlaceholderText("First Citizen:"), { target: { value: "Hello" } });
+
+    expect(await screen.findByText("Loading the checkpoint into memory…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Generate" })).toBeDisabled();
+
+    finishLoad({
+      session_id: "s",
+      tokenizer_type: "character",
+      param_count_m: 1.2,
+      cfg: { d_model: 256, n_layers: 2, n_heads: 4, n_ctx: 128 },
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Generate" })).toBeEnabled());
+    expect(screen.queryByText("Loading the checkpoint into memory…")).not.toBeInTheDocument();
+  });
+
+  it("says why a checkpoint failed to load", async () => {
+    fetchJsonMock.mockImplementation(async (path) => {
+      if (path === "/api/checkpoints") {
+        return { checkpoints: [{ id: "ckpt-1", name: "checkpoint_1.pt", mtime: 100 }] };
+      }
+      if (path === "/api/inference/sessions") {
+        throw new Error(JSON.stringify({ detail: "Checkpoint not found" }));
+      }
+      if (path === "/api/docs/inference-code") return { snippets: [] };
+      return {};
+    });
+    render(<InferencePage />);
+    expect(await screen.findByText("Couldn't load this checkpoint: Checkpoint not found")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Generate" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+  });
+});
