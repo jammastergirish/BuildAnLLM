@@ -97,6 +97,10 @@ describe("InferencePage", () => {
       expect(screen.getByText("character")).toBeInTheDocument();
     });
 
+    // Diagnostics wait for a prompt.
+    expect(screen.getByText("Type a prompt to see the model's internals.")).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText("First Citizen:"), { target: { value: "AB" } });
+
     await waitFor(() => {
       expect(screen.getByText(/1\. A/)).toBeInTheDocument();
     });
@@ -161,6 +165,12 @@ describe("InferencePage", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<InferencePage />);
+
+    // The prompt box starts empty, with "First Citizen:" only as a placeholder,
+    // so Generate waits for a prompt.
+    const promptBox = screen.getByPlaceholderText("First Citizen:") as HTMLTextAreaElement;
+    expect(promptBox.value).toBe("");
+    fireEvent.change(promptBox, { target: { value: "It was a cold morning" } });
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Generate" })).toBeEnabled();

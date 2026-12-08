@@ -12,12 +12,12 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 
 from backend.app.core.demo import block_if_demo
-from backend.app.core.jobs import TrainingJob
+from backend.app.core.jobs import SampleSettings, TrainingJob
 from backend.app.core.state import job_registry
 from backend.app.schemas.training import AttentionRequest, InspectRequest, JobStatusResponse, JobStepRequest, PretrainJobPayload
-from backend.app.services.model_config import build_model_config
+from backend.app.services.model_config import build_model_config, count_parameters
 from backend.app.services.training_inspect import build_attention_map, build_pretrain_inspect
-from pretraining.data.dataset import TransformerDataset
+from pretraining.data.dataset import TransformerDataset, vocab_size_for
 from pretraining.model.model import TransformerModel
 from pretraining.training.training_args import TransformerTrainingArgs
 from pretraining.training.trainer import TransformerTrainer
@@ -114,10 +114,47 @@ async def create_job(
         eval_interval=parsed.training.eval_interval,
         save_interval=parsed.training.save_interval,
     )
+    if parsed.sampling is not None and parsed.sampling.interval > 0:
+        job.sample_settings = SampleSettings(
+            prompt=parsed.sampling.prompt,
+            interval=parsed.sampling.interval,
+            max_new_tokens=parsed.sampling.max_new_tokens,
+        )
     job_registry.add(job)
     job.start(paused=not parsed.auto_start)
 
     return JobStatusResponse(**job._status_payload())
+
+
+@router.post("/param-count")
+async def param_count(
+    payload: str = Form(...),
+    training_file: Optional[UploadFile] = File(default=None),
+) -> dict:
+    """Count the parameters the model would have, for the settings on the page.
+
+    Uses the same text, config and vocabulary rules as starting a job, so the
+    figure matches the model a job would build.
+    """
+    parsed = _parse_payload(payload)
+    text = _read_training_text(training_file, parsed.training_text_paths)
+    try:
+        cfg = build_model_config(parsed.model_config_data)
+        cfg.d_vocab = vocab_size_for(parsed.tokenizer_type, text, cfg.d_vocab)
+        return count_parameters(cfg, use_einops=parsed.use_einops)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/jobs/{job_id}/sample", dependencies=[Depends(block_if_demo)])
+def sample_job(job_id: str) -> dict:
+    """Write a sample from the model now. Waits for the current step to finish."""
+    job = job_registry.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.sample_settings is None:
+        raise HTTPException(status_code=400, detail="This job was started without live samples")
+    return job.sample_now()
 
 
 @router.get("/jobs/{job_id}", response_model=JobStatusResponse)

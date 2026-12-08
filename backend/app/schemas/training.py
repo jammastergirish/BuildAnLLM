@@ -18,6 +18,14 @@ class PretrainTrainingParams(BaseModel):
     save_interval: int = 1000
 
 
+class PretrainSamplingParams(BaseModel):
+    """Live samples written while the job runs, so people can watch the writing improve."""
+
+    prompt: str = Field(default="It was a cold morning in London and", min_length=1)
+    interval: int = Field(default=250, ge=0)  # steps between samples; 0 turns them off
+    max_new_tokens: int = Field(default=60, ge=1, le=500)
+
+
 class PretrainJobPayload(BaseModel):
     model_config_data: Dict[str, Any] = Field(alias="model_config")
     tokenizer_type: str = "bpe-tiktoken"
@@ -25,6 +33,7 @@ class PretrainJobPayload(BaseModel):
     training: PretrainTrainingParams = Field(default_factory=PretrainTrainingParams)
     training_text_paths: Optional[List[str]] = None
     auto_start: bool = True
+    sampling: Optional[PretrainSamplingParams] = None
 
     model_config = ConfigDict(populate_by_name=True)
 

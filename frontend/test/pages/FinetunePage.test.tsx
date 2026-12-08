@@ -177,7 +177,7 @@ describe("FinetunePage", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "LoRA" }));
-    fireEvent.click(screen.getByRole("button", { name: "Start Fine-Tuning" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start Supervised Fine-Tuning" }));
 
     await waitFor(() => {
       expect(fetchJsonMock).toHaveBeenCalledWith(
@@ -207,8 +207,8 @@ describe("FinetunePage", () => {
 
     render(<FinetunePage />);
 
-    expect(screen.getByRole("button", { name: "Start Fine-Tuning" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Start Supervised Fine-Tuning" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Step" })).toBeDisabled();
-    expect(screen.getByText("Demo mode: fine-tuning disabled.")).toBeInTheDocument();
+    expect(screen.getByText("Demo mode: supervised fine-tuning disabled.")).toBeInTheDocument();
   });
 });

@@ -22,7 +22,7 @@ I'm incredibly grateful to all those from whom I learned and borrowed ideas (see
 1. [Usage Guide](#usage-guide)
 2. [Key Concepts](#key-concepts)
 3. [Pre-Training Pipeline](#pre-training-pipeline)
-4. [Fine-Tuning Pipeline](#fine-tuning-pipeline)
+4. [Supervised Fine-Tuning Pipeline](#supervised-fine-tuning-pipeline)
 5. [Reinforcement Learning Pipeline](#reinforcement-learning-pipeline)
 6. [Inference and Sampling](#inference-and-sampling)
 7. [Core Components Deep Dive](#core-components-deep-dive)
@@ -43,9 +43,9 @@ The following command will install `uv` and run the **FastAPI + Next.js** app:
 The app will open in your browser with the following pages:
 - **Overview**: System details and this README
 - **Pre-Training Page**: Configure and pre-train models with a visual interface
-- **Fine-Tuning Page**: Fine-tune pre-trained models on prompt/response pairs
-- **RL Page**: Improve a fine-tuned model with reinforcement learning (GRPO) on arithmetic
-- **Inference Page**: Generate text from trained models (pre-trained or fine-tuned)
+- **Supervised Fine-Tuning Page**: Fine-tune pre-trained models on prompt/response pairs (SFT)
+- **Reinforcement Learning Page**: Improve a supervised fine-tuned model with reinforcement learning (GRPO) on arithmetic. Reinforcement learning is a second kind of fine-tuning
+- **Inference Page**: Generate text from trained models (pre-trained, SFT or RL)
 - **Playground**
 
 ### Pre-Training
@@ -70,6 +70,7 @@ The app will open in your browser with the following pages:
 5. Set training hyperparameters (batch size, learning rate, epochs, etc.)
 6. Click **"Start Training"** to enter the **Interactive Training Mode**:
    - **Glass Box Training**: Watch the model learn step-by-step.
+   - **Live Samples**: The model completes a prompt before training starts and every few hundred steps (250 by default), so you can watch its writing improve. Samples use a fixed temperature and seed, so changes between them come from training. **Sample now** writes one on demand, even while paused.
    - **Colored Tokens**: See exactly how the tokenizer splits your input text with color-coded tokens (hover for IDs).
    - **Real-time Controls**: **Start/Pause/Resume** and ⏭️ **Step to Next Batch** buttons for manual stepping.
    - **Attention Heatmaps**: Visualize how the model attends to different tokens in the sequence (visible when paused).
@@ -83,7 +84,7 @@ The RL page trains a model to add numbers. A program checks every answer, and th
 
 #### How To
 
-1. **Fine-tune first.** On the Fine-Tuning page, pick a checkpoint trained with the GPT-2 (tiktoken) tokenizer and choose the **Arithmetic (for RL)** dataset. This sets working hyperparameters and saves a checkpoint every 500 steps. It takes about 4 minutes on an M-series Mac.
+1. **Fine-tune first.** On the Supervised Fine-Tuning page, pick a checkpoint trained with the GPT-2 (tiktoken) tokenizer and choose the **Arithmetic (for RL)** dataset. This sets working hyperparameters and saves a checkpoint every 500 steps. It takes about 4 minutes on an M-series Mac.
 2. On the RL page, select one of the resulting SFT checkpoints and click **Load**. An intermediate checkpoint (for example `checkpoint_2500.pt`) often works best: it uses the answer format reliably but still gets some sums wrong, which leaves RL room to improve.
 3. Click **Sample only** to watch the model answer without changing it, or **Train** to apply updates. Each answer's tokens are coloured by its advantage: green answers beat their group and get pushed up, red ones get pushed down.
 4. Click **Run held-out check** to score the starting model and the current model on problems that neither SFT nor RL ever saw.
@@ -94,9 +95,9 @@ The RL page trains a model to add numbers. A program checks every answer, and th
 #### How To
 
 1. Select a checkpoint from the dropdown (auto-scans `checkpoints/` directory)
-   - Shows both pre-trained and fine-tuned checkpoints
-   - Clearly labeled: "🏁 Final Model (Pre-trained)" vs "🏁 Final Model (Fine-tuned)"
-   - Fine-tuned models are in `checkpoints/{timestamp}/sft/` subdirectories
+   - Shows pre-trained, supervised fine-tuned (SFT) and reinforcement learning (RL) checkpoints
+   - SFT and RL checkpoints are labelled with an "SFT" or "RL" prefix
+   - SFT checkpoints are in `checkpoints/{timestamp}/sft/`, RL checkpoints in `checkpoints/{timestamp}/rl/`
 2. Enter a prompt
 3. Configure sampling parameters (temperature, top-k, top-p)
 4. Click "Generate" to create text
@@ -187,7 +188,7 @@ In the Glass Box view (Pre-Training and Inference), you can see this process hap
 - **RoPE** (LLaMA): Rotates query/key vectors by position-dependent angles
 - **ALiBi** (OLMo): Adds distance-based bias to attention scores
 
-### 7. Pre-training vs Fine-tuning
+### 7. Pre-training vs Supervised Fine-Tuning
 
 **Pre-training**:
 - Train on large, diverse text corpus
@@ -321,7 +322,7 @@ optimizer.step()
 
 ---
 
-## Fine-Tuning Pipeline
+## Supervised Fine-Tuning Pipeline
 
 ### 1. Data Loading (`finetuning/data/sft_dataset.py`)
 
@@ -427,12 +428,10 @@ optimizer.step()
 ### 3. Checkpoint Organization
 
 **Pre-trained checkpoints**: `checkpoints/{timestamp}/final_model.pt`
-**Fine-tuned checkpoints**: `checkpoints/{timestamp}/sft/final_model.pt`
+**Supervised fine-tuned (SFT) checkpoints**: `checkpoints/{timestamp}/sft/final_model.pt`
 **RL checkpoints**: `checkpoints/{timestamp}/rl/final_model.pt`
 
-Both checkpoints are visible in the inference page, clearly labeled:
-- "🏁 Final Model (Pre-trained)"
-- "🏁 Final Model (Fine-tuned)"
+All three appear on the Inference page. SFT and RL checkpoints carry an "SFT" or "RL" prefix.
 
 ---
 
@@ -480,7 +479,7 @@ Each round takes one gradient step on answers that the current model sampled. Th
 
 ### Text Generation (`inference/sampler.py`)
 
-**Note**: The inference page supports both pre-trained and fine-tuned models. Fine-tuned models are often better at following instructions and generating appropriate responses to prompts.
+**Note**: The inference page supports pre-trained, supervised fine-tuned (SFT) and RL models. SFT models are often better at following instructions and generating appropriate responses to prompts.
 
 **Purpose**: Generate text from a trained model.
 

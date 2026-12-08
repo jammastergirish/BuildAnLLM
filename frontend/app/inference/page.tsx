@@ -42,7 +42,7 @@ export default function InferencePage() {
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [selectedCheckpoint, setSelectedCheckpoint] = useState<string>("");
   const [session, setSession] = useState<SessionInfo | null>(null);
-  const [prompt, setPrompt] = useState("First Citizen:");
+  const [prompt, setPrompt] = useState("");
   const [maxNewTokens, setMaxNewTokens] = useState(200);
   const [temperature, setTemperature] = useState(0.8);
   const [topK, setTopK] = useState<number | "">("");
@@ -224,7 +224,7 @@ export default function InferencePage() {
   };
 
   const runDiagnostics = useCallback(async () => {
-    if (!session || isDemo) return;
+    if (!session || isDemo || prompt.trim() === "") return;
     setError(null);
     setIsDiagnosticsLoading(true);
     try {
@@ -371,7 +371,11 @@ export default function InferencePage() {
           <div className="grid-2">
             <div>
               <label>Prompt</label>
-              <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} />
+              <textarea
+                value={prompt}
+                placeholder="First Citizen:"
+                onChange={(event) => setPrompt(event.target.value)}
+              />
             </div>
             <div className="grid-3">
               <div>
@@ -400,7 +404,7 @@ export default function InferencePage() {
             <button
               className="primary"
               onClick={generate}
-              disabled={!session || isGenerating || isDemo}
+              disabled={!session || isGenerating || isDemo || prompt.trim() === ""}
             >
               {isGenerating ? "Generating..." : "Generate"}
             </button>
@@ -540,6 +544,8 @@ export default function InferencePage() {
               {session
                 ? isDiagnosticsLoading
                   ? "Running diagnostics..."
+                  : prompt.trim() === ""
+                  ? "Type a prompt to see the model's internals."
                   : "Diagnostics update automatically when you change the prompt."
                 : "Load a checkpoint to view diagnostics."}
             </p>

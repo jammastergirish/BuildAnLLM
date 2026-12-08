@@ -222,7 +222,7 @@ export default function FinetunePage() {
     }
     if (lastEvent.type === "error") {
       const payload = lastEvent.payload as { message?: string };
-      setError(payload?.message || "Fine-tuning error");
+      setError(payload?.message || "Supervised fine-tuning error");
     }
   }, [lastEvent]);
 
@@ -484,13 +484,13 @@ export default function FinetunePage() {
         sections={finetuneSections}
         activeId={activeSection}
         onNavigate={setActiveSection}
-        ariaLabel="Fine-tuning sections"
+        ariaLabel="Supervised fine-tuning sections"
       />
       <div className="page-content">
         <section id="checkpoint" className="section scroll-section">
         <div className="section-title">
           <h2>Select Model</h2>
-          <p>Pick a pre-trained checkpoint to fine-tune.</p>
+          <p>Pick a pre-trained checkpoint for supervised fine-tuning.</p>
         </div>
         <div className="card">
           <select
@@ -673,7 +673,7 @@ export default function FinetunePage() {
       <section id="hyperparameters" className="section scroll-section">
         <div className="section-title">
           <h2>Hyperparameters</h2>
-          <p>Optimize fine-tuning behavior.</p>
+          <p>Optimize supervised fine-tuning.</p>
         </div>
         <div className="card">
           <details className="expander">
@@ -833,9 +833,9 @@ export default function FinetunePage() {
           isPaused={isPaused}
           isCreating={isCreating}
           disabled={isDemo}
-          disabledReason={isDemo ? "Demo mode: fine-tuning disabled." : undefined}
+          disabledReason={isDemo ? "Demo mode: supervised fine-tuning disabled." : undefined}
           progress={progress}
-          startLabel="Start Fine-Tuning"
+          startLabel="Start Supervised Fine-Tuning"
           error={error}
           onPrimary={handlePrimaryAction}
           onStep={stepJob}

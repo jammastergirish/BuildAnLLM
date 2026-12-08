@@ -89,7 +89,7 @@ const rlSections = [
 
 const STAGE_LABEL: Record<string, string> = {
   pretrain: "Pre-trained",
-  sft: "Fine-tuned (SFT)",
+  sft: "Supervised fine-tuned (SFT)",
   rl: "RL",
 };
 
@@ -382,7 +382,7 @@ export default function RLPage() {
               answers to the same question: if every answer is wrong, or every
               answer is right, there is nothing to learn from. So first go to{" "}
               <Link href="/finetune" className="text-link">
-                Fine-Tuning
+                Supervised Fine-Tuning
               </Link>
               , pick a checkpoint trained with the GPT-2 (tiktoken) tokenizer,
               and choose the <b>Arithmetic</b> dataset. Then load the result
@@ -447,7 +447,7 @@ export default function RLPage() {
                 </pre>
                 {!session.is_finetuned && (
                   <p style={noteStyle}>
-                    This checkpoint has not been fine-tuned. It has probably
+                    This checkpoint has not been through supervised fine-tuning. It has probably
                     never seen the answer format, so every answer will score the
                     same and GRPO will have nothing to learn from.
                   </p>
