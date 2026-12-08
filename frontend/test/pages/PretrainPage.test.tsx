@@ -87,17 +87,17 @@ describe("PretrainPage", () => {
     fetchJsonMock.mockImplementation(async (path) => {
       if (path === "/api/pretrain/data-sources") return defaultDataSources;
       if (path === "/api/pretrain/param-count") {
-        return { total: 28952576, word_tables: 25731584, d_vocab: 50257 };
+        return { total: 28952576, token_tables: 25731584, d_vocab: 50257 };
       }
       if (path === "/api/docs/model-code") return { snippets: [] };
       return {};
     });
     render(<PretrainPage />);
     expect(await screen.findByText(/28\.95M/)).toBeInTheDocument();
-    expect(screen.getByText("of which 25.73 million are the word tables")).toBeInTheDocument();
+    expect(screen.getByText("of which 25.73 million are the token tables")).toBeInTheDocument();
   });
 
-  it("shows live samples newest first", async () => {
+  it("shows the newest live sample on a timeline", async () => {
     fetchJsonMock.mockImplementation(async (path) => {
       if (path === "/api/pretrain/data-sources") return defaultDataSources;
       if (path === "/api/docs/model-code") return { snippets: [] };
@@ -115,16 +115,15 @@ describe("PretrainPage", () => {
     });
     rerender(<PretrainPage />);
     act(() => {
-      sse.lastEvent = sample(1000, 180, " a cold day");
+      sse.lastEvent = sample(1000, 185, " a cold day");
     });
     rerender(<PretrainPage />);
 
-    const labels = await screen.findAllByText(/^step \d/);
-    expect(labels.map((node) => node.textContent)).toEqual([
-      "step 1,000 · 3 min",
-      "step 0 · before training",
-    ]);
-    expect(screen.getByText(/a cold day/)).toBeInTheDocument();
+    expect(await screen.findByText("step 1,000 · 3 min 5 s")).toBeInTheDocument();
+    expect(screen.getByText("2 of 2")).toBeInTheDocument();
+    const slider = screen.getByRole("slider", { name: "Move through training" });
+    fireEvent.change(slider, { target: { value: "0" } });
+    expect(screen.getByText("step 0 · before training")).toBeInTheDocument();
     sse.lastEvent = null;
   });
 

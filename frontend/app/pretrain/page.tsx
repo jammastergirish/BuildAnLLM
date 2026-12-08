@@ -9,6 +9,7 @@ import MarkdownBlock from "../../components/MarkdownBlock";
 import LineChart from "../../components/LineChart";
 import Modal from "../../components/Modal";
 import RangeSlider from "../../components/RangeSlider";
+import SampleTimeline, { SamplePayload } from "../../components/SampleTimeline";
 import SideNav from "../../components/SideNav";
 import StatCard from "../../components/StatCard";
 import TokenRainbow from "../../components/TokenRainbow";
@@ -18,7 +19,7 @@ import LossLandscape3D from "../../components/LossLandscape3D";
 import { fetchJson, makeFormData, CodeSnippet, JobStatus } from "../../lib/api";
 import { useSse } from "../../lib/useSse";
 import { useScrollSpy } from "../../lib/useScrollSpy";
-import { formatDuration, formatSampleLabel, formatTimestamp } from "../../lib/time";
+import { formatDuration, formatTimestamp } from "../../lib/time";
 import { useDemoMode } from "../../lib/demo";
 import {
   defaultModelConfig,
@@ -54,18 +55,7 @@ const pretrainSections = [
   { id: "logs", label: "Logs" },
 ];
 
-// A completion written by the live model while it trains (a "sample" event).
-type SamplePayload = {
-  iter: number;
-  elapsed_time: number;
-  on_demand: boolean;
-  prompt: string;
-  text: string;
-  dropped_characters?: string[];
-  error?: string;
-};
-
-type ParamCount = { total: number; word_tables: number; d_vocab: number };
+type ParamCount = { total: number; token_tables: number; d_vocab: number };
 
 const defaultSampleSettings = {
   prompt: "It was a cold morning in London and",
@@ -251,7 +241,7 @@ export default function PretrainPage() {
     }
     if (lastEvent.type === "sample") {
       const payload = lastEvent.payload as SamplePayload;
-      setSamples((prev) => [payload, ...prev]);
+      setSamples((prev) => [...prev, payload]);
     }
     if (lastEvent.type === "done") {
       const payload = lastEvent.payload as JobStatus;
@@ -1363,7 +1353,7 @@ export default function PretrainPage() {
                         color: "var(--ink-2)",
                       }}
                     >
-                      of which {(paramCount.word_tables / 1e6).toFixed(2)} million are the word tables
+                      of which {(paramCount.token_tables / 1e6).toFixed(2)} million are the token tables
                     </span>
                   </>
                 ) : paramCountError ? (
@@ -1695,58 +1685,13 @@ export default function PretrainPage() {
             Set the interval to 0 to turn samples off. These settings are fixed once training starts.
           </p>
 
-          <div style={{ marginTop: 20, display: "flex", flexDirection: "column", gap: 16 }}>
+          <div style={{ marginTop: 20 }}>
             {samples.length === 0 ? (
               <p style={{ fontSize: "1.25rem", color: "var(--ink-2)", margin: 0 }}>
                 {job ? "Waiting for the first sample..." : "Start training to see the model write."}
               </p>
             ) : (
-              samples.map((sample, index) => (
-                <div
-                  key={`${sample.iter}-${sample.elapsed_time}-${index}`}
-                  style={{
-                    padding: "16px 20px",
-                    borderRadius: 12,
-                    background: "var(--bg-1)",
-                    border: index === 0 ? "2px solid var(--accent)" : "1px solid var(--stroke)",
-                  }}
-                >
-                  <div
-                    style={{
-                      fontSize: "1.1rem",
-                      fontWeight: 700,
-                      color: "var(--accent)",
-                      marginBottom: 8,
-                    }}
-                  >
-                    {formatSampleLabel(sample.iter, sample.elapsed_time)}
-                    {sample.on_demand ? " · on demand" : ""}
-                  </div>
-                  {sample.error ? (
-                    <p style={{ fontSize: "1.25rem", margin: 0 }}>{sample.error}</p>
-                  ) : (
-                    <p
-                      style={{
-                        fontSize: "1.6rem",
-                        lineHeight: 1.5,
-                        margin: 0,
-                        whiteSpace: "pre-wrap",
-                        wordBreak: "break-word",
-                        fontFamily: "Georgia, 'Times New Roman', serif",
-                      }}
-                    >
-                      <span style={{ color: "var(--ink-2)" }}>{sample.prompt}</span>
-                      <span style={{ color: "var(--ink-1)" }}>{sample.text}</span>
-                    </p>
-                  )}
-                  {sample.dropped_characters && sample.dropped_characters.length > 0 && (
-                    <p style={{ color: "var(--ink-2)", margin: "8px 0 0" }}>
-                      Left out of the prompt, because the training text never uses them:{" "}
-                      {sample.dropped_characters.map((c) => JSON.stringify(c)).join(" ")}
-                    </p>
-                  )}
-                </div>
-              ))
+              <SampleTimeline samples={samples} />
             )}
           </div>
         </div>
