@@ -78,6 +78,14 @@ The app will open in your browser with the following pages:
    - **3D Loss Landscape**: A real-time visualization of the optimization trajectory projected onto a 2D plane (using random projections). Watch how the model navigates the loss surface.
    - **Layer Gradient Norms**: Monitors the gradient magnitude across different layers (Embeddings, Attention Headers, MLPs, Norms) to detect training instabilities like vanishing or exploding gradients.
 
+### One Run at a Time, and Reloading
+
+- Only one training job runs at a time: pre-training, supervised fine-tuning or a loaded RL session. Starting another while one is running or paused is refused with a message saying which job holds the machine. Press **Stop / Reset** (or **Stop / Unload** on the RL page) to end it; that ends the training thread and frees the model's memory.
+- Reloading a page, or coming back to it, reattaches to its run: progress, controls, the full loss curve, every evaluation and every sample come back, and the settings form shows the run's settings, locked. If the connection drops, the page reconnects by itself.
+- A finished run stays on its page, with a note saying where the final checkpoint was saved, until you press **Stop / Reset** or start a new run.
+- While a job is active, every other page shows its progress under the site name, linking back to it.
+- RL rounds run only while the RL page asks for them: reloading in the middle of **Train N updates** keeps the updates done so far but stops the loop.
+
 ### Reinforcement Learning (GRPO)
 
 The RL page trains a model to add numbers. A program checks every answer, and the model learns from which of its own answers scored better.

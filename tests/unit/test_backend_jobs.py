@@ -97,3 +97,36 @@ def test_inference_registry_crud():
     assert registry.get("session-1") is session
     registry.remove("session-1")
     assert registry.list() == {}
+
+
+@pytest.mark.unit
+def test_curve_history_thins_long_runs():
+    """A 30,000-step run keeps at most MAX_CURVE_POINTS evenly spaced points."""
+    from backend.app.core.jobs import MAX_CURVE_POINTS, CurveHistory
+
+    curve = CurveHistory()
+    for step in range(1, 30001):
+        curve.add(step, {"iter": step})
+    iters = [p["iter"] for p in curve.points]
+    assert len(iters) < MAX_CURVE_POINTS
+    assert iters == sorted(iters)
+    assert iters[0] == 1  # the untrained loss is kept
+    assert iters[-1] > 29_000
+    gaps = {b - a for a, b in zip(iters[1:], iters[2:])}
+    assert len(gaps) == 1  # evenly spaced after the first point
+
+
+@pytest.mark.unit
+def test_event_hub_sends_to_every_page_and_keeps_nothing_unread():
+    from backend.app.core.jobs import EventHub
+
+    hub = EventHub()
+    hub.put("log", {"n": 0})  # nobody listening: dropped, not stored
+    first, second = hub.subscribe(), hub.subscribe()
+    hub.put("log", {"n": 1})
+    assert EventHub.get(first).data == {"n": 1}
+    assert EventHub.get(second).data == {"n": 1}
+    assert EventHub.get(first, timeout=0.01) is None
+    hub.unsubscribe(second)
+    hub.put("log", {"n": 2})
+    assert EventHub.get(second, timeout=0.01) is None

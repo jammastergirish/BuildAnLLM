@@ -14,7 +14,16 @@ import ModelConfigSummary from "../../components/ModelConfigSummary";
 import GradientChart from "../../components/GradientChart";
 import LossLandscape3D from "../../components/LossLandscape3D";
 import { fetchJson, makeFormData, Checkpoint, CodeSnippet, JobStatus } from "../../lib/api";
-import { useSse } from "../../lib/useSse";
+import { useJobStream } from "../../lib/useJobStream";
+import {
+  CurrentJob,
+  JOB_KIND_LABELS,
+  appendThinned,
+  describeJobProgress,
+  fetchCurrentJob,
+  readApiError,
+  stopJob,
+} from "../../lib/jobs";
 import { useScrollSpy } from "../../lib/useScrollSpy";
 import MarkdownBlock from "../../components/MarkdownBlock";
 import { finetuneEquations, loraEquations } from "../../lib/equations";
@@ -34,6 +43,9 @@ type MetricsPayload = {
   layer_grads?: { layer: string; norm: number }[];
   trajectory?: { x: number; y: number; loss?: number };
 };
+
+// The log panel shows the newest lines only, so a long run can't fill the page.
+const MAX_LOG_LINES = 300;
 
 const finetuneSections = [
   { id: "checkpoint", label: "Checkpoint" },
@@ -78,6 +90,10 @@ export default function FinetunePage() {
     save_interval: 500,
   });
   const [job, setJob] = useState<JobStatus | null>(null);
+  const [runOutput, setRunOutput] = useState<{ output_dir?: string | null; final_checkpoint?: string | null } | null>(null);
+  // A job of another kind (pre-training or RL) that holds the machine.
+  const [otherJob, setOtherJob] = useState<CurrentJob | null>(null);
+  const [runUploadedFile, setRunUploadedFile] = useState<string | null>(null);
   const [metrics, setMetrics] = useState<MetricsPayload | null>(null);
   const [metricsHistory, setMetricsHistory] = useState<MetricsPayload[]>([]);
   const [evalHistory, setEvalHistory] = useState<Record<string, number>[]>([]);
@@ -105,7 +121,7 @@ export default function FinetunePage() {
   useEffect(() => {
     fetchJson<{ checkpoints: Checkpoint[] }>("/api/checkpoints")
       .then((data) => setCheckpoints(data.checkpoints))
-      .catch((err) => setError((err as Error).message));
+      .catch((err) => setError(readApiError(err)));
   }, []);
 
   useEffect(() => {
@@ -117,7 +133,7 @@ export default function FinetunePage() {
       `/api/checkpoints/${encodeURIComponent(selectedCheckpoint)}`
     )
       .then((data) => setCheckpointConfig(data.cfg))
-      .catch((err) => setError((err as Error).message));
+      .catch((err) => setError(readApiError(err)));
   }, [selectedCheckpoint]);
 
   useEffect(() => {
@@ -154,83 +170,125 @@ export default function FinetunePage() {
   }, [availableCheckpoints, selectedCheckpoint]);
 
   const ssePath = job ? `/api/finetune/jobs/${job.job_id}/events` : undefined;
-  const { lastEvent, error: sseError } = useSse(ssePath, Boolean(job));
   const withTimestamp = (message: string) => `[${formatTimestamp()}] ${message}`;
   const { activeSection, setActiveSection } = useScrollSpy(finetuneSections);
 
-  useEffect(() => {
-    if (!lastEvent) {
+  // Show the form as the run was actually set up.
+  const applyRunSettings = (settings: Record<string, any> | null | undefined) => {
+    if (!settings || !settings.checkpoint_id) return;
+    setSelectedCheckpoint(settings.checkpoint_id);
+    setMethod(settings.use_lora ? "lora" : "full");
+    setLoraConfig((prev) => ({
+      ...prev,
+      lora_rank: settings.lora_rank ?? prev.lora_rank,
+      lora_alpha: settings.lora_alpha ?? prev.lora_alpha,
+      lora_dropout: settings.lora_dropout ?? prev.lora_dropout,
+      lora_target_modules: settings.lora_target_modules ?? prev.lora_target_modules,
+    }));
+    if (settings.max_length) setMaxLength(settings.max_length);
+    if (settings.training) setTrainingParams((prev) => ({ ...prev, ...settings.training }));
+    if (typeof settings.auto_start === "boolean") setAutoStart(settings.auto_start);
+    if (settings.dataset === "default" || settings.dataset === "arithmetic") setDataset(settings.dataset);
+    setRunUploadedFile(settings.uploaded_file ?? null);
+  };
+
+  // Rebuild the page from the job's whole history (sent first on every
+  // connection, so this also restores the page after a reload or a drop).
+  const applySnapshot = (snapshot: Record<string, any>) => {
+    const summary = snapshot.job ?? {};
+    setJob((prev) => ({ ...(prev ?? {}), ...summary }) as JobStatus);
+    setRunOutput({ output_dir: summary.output_dir, final_checkpoint: summary.final_checkpoint });
+    const points = (snapshot.metrics ?? []) as MetricsPayload[];
+    setMetricsHistory(points);
+    setMetrics(snapshot.last_metrics ?? null);
+    setActiveLayerGrads(snapshot.last_metrics?.layer_grads ?? []);
+    setTrajectoryHistory(
+      points
+        .filter((p) => p.trajectory && typeof p.trajectory.x === "number")
+        .map((p) => ({ x: p.trajectory!.x, y: p.trajectory!.y, loss: p.loss }))
+    );
+    setEvalHistory(snapshot.evals ?? []);
+    setLogs(((snapshot.logs ?? []) as string[]).slice().reverse().slice(0, MAX_LOG_LINES));
+    applyRunSettings(snapshot.settings);
+  };
+
+  const handleJobEvent = (type: string, payload: any) => {
+    if (type === "snapshot") {
+      applySnapshot(payload);
       return;
     }
-    if (lastEvent.type === "status") {
-      const payload = lastEvent.payload as JobStatus;
+    if (type === "status") {
       setJob((prev) => (prev ? { ...prev, ...payload } : payload));
     }
-    if (lastEvent.type === "metrics") {
-      const payload = lastEvent.payload as MetricsPayload;
-      setMetrics(payload);
-      setMetricsHistory((prev) => [...prev.slice(-199), payload]);
-      
-      // Update visualization states
-      if (payload.layer_grads) {
-        setActiveLayerGrads(payload.layer_grads);
+    if (type === "metrics") {
+      const point = payload as MetricsPayload;
+      setMetrics(point);
+      const { layer_grads: _grads, ...curvePoint } = point;
+      setMetricsHistory((prev) => {
+        const last = prev[prev.length - 1]?.iter ?? 0;
+        return (point.iter ?? 0) > last ? appendThinned(prev, curvePoint) : prev;
+      });
+      if (point.layer_grads) {
+        setActiveLayerGrads(point.layer_grads);
       }
-      if (payload.trajectory && typeof payload.trajectory.x === 'number' && typeof payload.trajectory.y === 'number') {
-         const newPoint = {
-            x: payload.trajectory.x,
-            y: payload.trajectory.y,
-            loss: payload.loss
-         };
-        setTrajectoryHistory((prev) => [...prev, newPoint]);
+      if (point.trajectory && typeof point.trajectory.x === "number" && typeof point.trajectory.y === "number") {
+        const newPoint = { x: point.trajectory.x, y: point.trajectory.y, loss: point.loss };
+        setTrajectoryHistory((prev) => [...prev, newPoint].slice(-500));
       }
-      
       setJob((prev) =>
         prev
           ? {
               ...prev,
-              iter: payload.iter ?? prev.iter,
-              max_iters: payload.max_iters ?? prev.max_iters,
+              iter: point.iter ?? prev.iter,
+              max_iters: point.max_iters ?? prev.max_iters,
             }
           : prev
       );
     }
-    if (lastEvent.type === "eval") {
-      const payload = lastEvent.payload as Record<string, number>;
+    if (type === "eval") {
       setEvalHistory((prev) => [...prev.slice(-199), payload]);
-    }
-    if (lastEvent.type === "checkpoint") {
-      const payload = lastEvent.payload as { iter: number };
-      setLogs((prev) => [withTimestamp(`Checkpoint saved at ${payload.iter}`), ...prev].slice(0, 200));
-    }
-    if (lastEvent.type === "eval") {
-      const payload = lastEvent.payload as { iter?: number; train_loss?: number; val_loss?: number };
       const iter = payload.iter ?? "?";
       const train = payload.train_loss?.toFixed?.(4) ?? "-";
       const val = payload.val_loss?.toFixed?.(4) ?? "-";
-      setLogs((prev) => [withTimestamp(`Eval @ ${iter}: train ${train}, val ${val}`), ...prev].slice(0, 200));
+      setLogs((prev) => [withTimestamp(`Eval @ ${iter}: train ${train}, val ${val}`), ...prev].slice(0, MAX_LOG_LINES));
     }
-    if (lastEvent.type === "log") {
-      const payload = lastEvent.payload as { message?: string };
-      const message = payload?.message;
-      if (message) {
-        setLogs((prev) => [withTimestamp(message), ...prev].slice(0, 200));
-      }
+    if (type === "checkpoint") {
+      setLogs((prev) => [withTimestamp(`Checkpoint saved at ${payload.iter}`), ...prev].slice(0, MAX_LOG_LINES));
     }
-    if (lastEvent.type === "done") {
-      const payload = lastEvent.payload as JobStatus;
+    if (type === "log" && payload?.message) {
+      setLogs((prev) => [withTimestamp(payload.message), ...prev].slice(0, MAX_LOG_LINES));
+    }
+    if (type === "done") {
       setJob((prev) => (prev ? { ...prev, ...payload } : payload));
+      setRunOutput({ output_dir: payload.output_dir, final_checkpoint: payload.final_checkpoint });
     }
-    if (lastEvent.type === "error") {
-      const payload = lastEvent.payload as { message?: string };
+    if (type === "error") {
       setError(payload?.message || "Supervised fine-tuning error");
     }
-  }, [lastEvent]);
+  };
 
+  const { status: streamStatus } = useJobStream(ssePath, handleJobEvent);
+
+  // On every visit, find the run if there is one: an SFT run reattaches, a
+  // run of another kind blocks starting a new one here.
   useEffect(() => {
-    if (sseError) {
-      setError(sseError);
-    }
-  }, [sseError]);
+    if (isDemo) return;
+    let cancelled = false;
+    fetchCurrentJob()
+      .then((current) => {
+        if (cancelled || !current) return;
+        if (current.kind === "finetune") {
+          setJob(current as unknown as JobStatus);
+          setRunOutput({ output_dir: current.output_dir, final_checkpoint: current.final_checkpoint });
+        } else if (current.active) {
+          setOtherJob(current);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isDemo]);
 
 
   const isRunning = job?.status === "running";
@@ -270,6 +328,8 @@ export default function FinetunePage() {
         method: "POST",
         body: form,
       });
+      setOtherJob(null);
+      setRunOutput(null);
       setJob(data);
       setMetrics(null);
       setLogs([]);
@@ -280,7 +340,10 @@ export default function FinetunePage() {
       setActiveLayerGrads([]);
       setTrajectoryHistory([]);
     } catch (err) {
-      setError((err as Error).message);
+      setError(readApiError(err));
+      fetchCurrentJob()
+        .then((current) => setOtherJob(current && current.kind !== "finetune" && current.active ? current : null))
+        .catch(() => {});
     } finally {
       setIsCreating(false);
     }
@@ -296,7 +359,7 @@ export default function FinetunePage() {
         body: JSON.stringify({ include_batch: false }),
       });
     } catch (err) {
-      setError((err as Error).message);
+      setError(readApiError(err));
     }
   };
 
@@ -323,17 +386,20 @@ export default function FinetunePage() {
   };
 
   const resetJob = async () => {
-    // Cancel the job if it exists and is running/paused
-    if (job && !["completed", "error", "canceled"].includes(job.status)) {
+    // Stop the run on the server (ending its training thread and freeing the
+    // model), or clear a finished run so it is no longer shown.
+    if (job) {
       try {
-        await fetchJson(`/api/finetune/jobs/${job.job_id}/cancel`, { method: "POST" });
+        await stopJob(job.job_id);
       } catch {
-        // Ignore cancel errors - we're resetting anyway
+        // Ignore stop errors - we're resetting anyway
       }
     }
 
     // Reset all training state
     setJob(null);
+    setRunOutput(null);
+    setRunUploadedFile(null);
     setMetrics(null);
     setMetricsHistory([]);
     setEvalHistory([]);
@@ -359,7 +425,7 @@ export default function FinetunePage() {
       });
       setSnippets(data.snippets);
     } catch (err) {
-      setError((err as Error).message);
+      setError(readApiError(err));
     }
   };
 
@@ -385,7 +451,7 @@ export default function FinetunePage() {
       setInspectData(data);
       setAttention([]);
     } catch (err) {
-      setError((err as Error).message);
+      setError(readApiError(err));
     }
   };
 
@@ -411,7 +477,7 @@ export default function FinetunePage() {
       );
       setAttention(data.attention);
     } catch (err) {
-      setError((err as Error).message);
+      setError(readApiError(err));
     }
   };
 
@@ -460,7 +526,7 @@ export default function FinetunePage() {
     if (!job || job.status !== "running") {
       return;
     }
-    if (!lastEvent || lastEvent.type !== "metrics") {
+    if (!metrics) {
       return;
     }
     const now = Date.now();
@@ -469,7 +535,7 @@ export default function FinetunePage() {
     }
     inspectThrottleRef.current = now;
     refreshInspect(0, true);
-  }, [lastEvent, job]);
+  }, [metrics, job]);
 
   useEffect(() => {
     if (!job || isRunning || !inspectData) {
@@ -487,6 +553,19 @@ export default function FinetunePage() {
         ariaLabel="Supervised fine-tuning sections"
       />
       <div className="page-content">
+        {job && (
+          <p className="run-note">
+            These settings are locked: they show what this run is training with. Press Stop / Reset in Train
+            to change them.
+            {runUploadedFile && (
+              <>
+                {" "}
+                The run uses an uploaded file ({runUploadedFile}), which can&apos;t be shown again here.
+              </>
+            )}
+          </p>
+        )}
+        <fieldset className="settings-lock" disabled={Boolean(job)}>
         <section id="checkpoint" className="section scroll-section">
         <div className="section-title">
           <h2>Select Model</h2>
@@ -794,6 +873,8 @@ export default function FinetunePage() {
         </div>
       </section>
 
+      </fieldset>
+
       <section id="understand" className="section scroll-section">
         <div className="section-title">
           <h2>Understand</h2>
@@ -832,8 +913,14 @@ export default function FinetunePage() {
           isRunning={isRunning}
           isPaused={isPaused}
           isCreating={isCreating}
-          disabled={isDemo}
-          disabledReason={isDemo ? "Demo mode: supervised fine-tuning disabled." : undefined}
+          disabled={isDemo || (!job && Boolean(otherJob))}
+          disabledReason={
+            isDemo
+              ? "Demo mode: supervised fine-tuning disabled."
+              : !job && otherJob
+              ? `${JOB_KIND_LABELS[otherJob.kind]} is using the machine (${describeJobProgress(otherJob)}). Stop it on its page before starting supervised fine-tuning.`
+              : undefined
+          }
           progress={progress}
           startLabel="Start Supervised Fine-Tuning"
           error={error}
@@ -841,6 +928,23 @@ export default function FinetunePage() {
           onStep={stepJob}
           onReset={resetJob}
         />
+        {streamStatus === "reconnecting" && (
+          <p className="run-note is-warning">Lost the connection to the server. Reconnecting…</p>
+        )}
+        {job?.status === "completed" && (
+          <p className="run-note">
+            Supervised fine-tuning complete.{" "}
+            {runOutput?.final_checkpoint
+              ? `The final checkpoint is saved to ${runOutput.final_checkpoint}.`
+              : runOutput?.output_dir
+              ? `Checkpoints are saved in ${runOutput.output_dir}.`
+              : ""}{" "}
+            Press Stop / Reset to set up a new run.
+          </p>
+        )}
+        {job?.status === "error" && (
+          <p className="run-note is-warning">Training stopped with an error. Press Stop / Reset to start again.</p>
+        )}
       </section>
 
       <section id="metrics" className="section scroll-section">

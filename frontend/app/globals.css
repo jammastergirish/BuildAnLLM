@@ -64,6 +64,7 @@ main {
 
 header.site-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
@@ -175,24 +176,37 @@ nav.primary a:hover {
   white-space: nowrap;
 }
 
+/* A slim full-width row at the top of the header. It used to sit between
+   the site name and the nav, where the longer nav labels squeezed it into a
+   tall strip at around 1,100 px. */
 .demo-banner {
-  flex: 1;
+  order: -1;
+  flex: 1 1 100%;
   display: flex;
   justify-content: center;
 }
 
 .demo-banner-card {
   width: 100%;
-  max-width: 360px;
   border: 1px solid var(--stroke);
-  border-radius: 16px;
-  padding: 10px 14px;
+  border-radius: 10px;
+  padding: 6px 14px;
   background: rgba(8, 8, 10, 0.9);
   box-shadow: var(--shadow);
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
-  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 12px;
+  align-items: baseline;
+  text-align: center;
+}
+
+.demo-banner-card > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 12px;
+  align-items: baseline;
 }
 
 .demo-banner.is-demo .demo-banner-card {
@@ -231,7 +245,7 @@ nav.primary a:hover {
 }
 
 .demo-banner-text {
-  margin: 6px 0 0;
+  margin: 0;
   font-size: 13px;
   color: var(--ink-1);
 }
@@ -1202,4 +1216,65 @@ footer.site-footer a:hover {
 .text-link:hover {
   color: var(--accent-2);
   text-decoration: underline;
+}
+
+/* Header note while a training job is running or paused, under the site name */
+.header-left {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.job-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-family: var(--font-mono), "IBM Plex Mono", "SFMono-Regular", Menlo, monospace;
+  border-radius: 999px;
+  border: 1px solid var(--stroke-strong);
+  color: var(--accent);
+  white-space: nowrap;
+  text-transform: none;
+  letter-spacing: 0.02em;
+}
+
+.job-indicator-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: job-indicator-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes job-indicator-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+
+/* Settings locked while a run uses them: a fieldset that looks like nothing */
+fieldset.settings-lock {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+fieldset.settings-lock:disabled {
+  opacity: 0.75;
+}
+
+.run-note {
+  margin: 12px 0 0;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--stroke-strong);
+  color: var(--ink-1);
+}
+
+.run-note.is-warning {
+  border-color: rgba(239, 68, 68, 0.6);
 }

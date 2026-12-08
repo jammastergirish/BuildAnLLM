@@ -5,8 +5,8 @@ import FinetunePage from "../../app/finetune/page";
 import { fetchJson } from "../../lib/api";
 import { useDemoMode } from "../../lib/demo";
 
-vi.mock("../../lib/useSse", () => ({
-  useSse: () => ({ lastEvent: null, error: null }),
+vi.mock("../../lib/useJobStream", () => ({
+  useJobStream: () => ({ status: "idle" }),
 }));
 
 vi.mock("../../lib/useScrollSpy", () => ({
