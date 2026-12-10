@@ -26,7 +26,7 @@ class RLRoundRequest(BaseModel):
     temperature: float = Field(default=1.0, ge=0.0, le=2.0)
     beta: float | None = None
     # Which marker the rewards come from. Answers are always checked strictly too.
-    marker: Literal["strict", "gullible"] = "strict"
+    marker: Literal["strict", "gullible", "close"] = "strict"
     # A fixed question for sampling without training. Ignored when training.
     a: int | None = None
     b: int | None = None
@@ -40,7 +40,7 @@ class RLCheckRequest(BaseModel):
     temperature: float = Field(default=1.0, ge=0.0, le=2.0)
     max_new_tokens: int = Field(default=16, ge=4, le=MAX_NEW_TOKENS_LIMIT)
     # The marker whose marks the check reports beside the truth.
-    marker: Literal["strict", "gullible"] = "strict"
+    marker: Literal["strict", "gullible", "close"] = "strict"
 
 
 class RLRunRequest(BaseModel):

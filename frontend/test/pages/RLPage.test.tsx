@@ -204,6 +204,7 @@ describe("RLPage", () => {
     });
     fireEvent.click(screen.getByRole("radio", { name: /Gullible marker/ }));
     expect(screen.getByText(/Nothing is reloaded/)).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: /Close-enough marker/ })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Resume" }));
     await waitFor(() => expect(fetchJsonMock).toHaveBeenCalledWith("/api/rl/sessions/rl-1/run", expect.anything()));
     const [, init] = fetchJsonMock.mock.calls.find(([path]) => path === "/api/rl/sessions/rl-1/run")!;
