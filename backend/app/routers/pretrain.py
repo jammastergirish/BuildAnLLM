@@ -13,7 +13,7 @@ from fastapi.responses import StreamingResponse
 from backend.app.core.demo import block_if_demo
 from backend.app.core.jobs import SampleSettings, TrainingJob
 from backend.app.core.state import job_registry
-from backend.app.core.streams import claim_or_409, ensure_no_active_job, job_event_stream, stop_job
+from backend.app.core.streams import claim_or_409, ensure_no_active_job, job_event_stream, sample_now, stop_job
 from backend.app.schemas.training import AttentionRequest, InspectRequest, JobStatusResponse, JobStepRequest, PretrainJobPayload
 from backend.app.services.model_config import build_model_config, count_parameters
 from backend.app.services.training_inspect import build_attention_map, build_pretrain_inspect
@@ -167,9 +167,7 @@ def sample_job(job_id: str) -> dict:
     job = job_registry.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    if job.sample_settings is None:
-        raise HTTPException(status_code=400, detail="This job was started without live samples")
-    return job.sample_now()
+    return sample_now(job)
 
 
 @router.get("/jobs/{job_id}", response_model=JobStatusResponse)

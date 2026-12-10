@@ -133,10 +133,53 @@ def reward_fn(text: str, target: int | None) -> tuple[float, bool, bool]:
     return near + fmt + cor, fmt > 0, cor > 0
 
 
+# The SFT dataset mixes numbers of 1 to this many digits.
+SFT_MAX_DIGITS = 3
+
+# Tokens added on top of the longest prompt and answer when a page sets its
+# length limits, so a model that adds a stray space still fits.
+LENGTH_MARGIN = 4
+
+
+def token_lengths(tokenizer, digits: int) -> dict[str, int]:
+    """How many tokens the longest problem with numbers of up to `digits` digits takes.
+
+    Returns the prompt and answer together (what supervised fine-tuning must
+    fit in its max length) and the answer alone (what RL must let the model
+    write). The two are encoded separately, as the SFT dataset encodes them.
+    Most tokenizers give every digit one token, so the largest numbers are the
+    longest; a sample of other problems covers tokenizers that don't.
+    """
+    hi = 10**digits - 1
+    lo = 0 if digits == 1 else 10 ** (digits - 1)
+    rng = random.Random(digits)
+    candidates = {(hi, hi), (lo, lo), (hi, lo)}
+    candidates |= {(rng.randint(0, hi), rng.randint(0, hi)) for _ in range(50)}
+    prompt_and_answer = answer = 0
+    for a, b in candidates:
+        n_prompt = len(tokenizer.encode(format_prompt(a, b)))
+        n_answer = len(tokenizer.encode(format_answer(a + b)))
+        prompt_and_answer = max(prompt_and_answer, n_prompt + n_answer)
+        answer = max(answer, n_answer)
+    return {"prompt_and_answer": prompt_and_answer, "answer": answer}
+
+
+PROMPT_RE = re.compile(r"Q: What is (-?[\d ]+?) \+ (-?[\d ]+?)\?\nA: $")
+
+
+def parse_prompt(prompt: str) -> tuple[int, int] | None:
+    """Inverse of format_prompt(): the two numbers, or None for any other text."""
+    m = PROMPT_RE.fullmatch(prompt)
+    if not m:
+        return None
+    a, b = parse_number(m.group(1)), parse_number(m.group(2))
+    return None if a is None or b is None else (a, b)
+
+
 def write_sft_csv(
     path: Path = SFT_CSV_PATH,
     n: int = 20000,
-    max_digits: int = 3,
+    max_digits: int = SFT_MAX_DIGITS,
     seed: int = 0,
 ) -> Path:
     """Write prompt/response pairs that teach the answer format.

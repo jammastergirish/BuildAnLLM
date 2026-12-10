@@ -57,6 +57,15 @@ def claim_or_409(job: Any) -> None:
         raise HTTPException(status_code=409, detail=exc.detail()) from exc
 
 
+def sample_now(job: Any) -> Dict[str, Any]:
+    """Write a sample from the job's model now. Waits for the current step to finish."""
+    if job.sample_settings is None:
+        raise HTTPException(status_code=400, detail="This job was started without live samples")
+    if job.trainer is None:
+        raise HTTPException(status_code=400, detail="Job was stopped")
+    return job.sample_now()
+
+
 def stop_job(job: Any) -> Dict[str, Any]:
     """End a job's training thread and free its model."""
     summary = state.active_jobs.stop(job.job_id)

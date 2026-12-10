@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { ReactNode, useEffect, useState } from "react";
 import { formatSampleLabel } from "../lib/time";
 
 // A completion written by the live model while it trains (a "sample" event).
@@ -12,6 +12,10 @@ export type SamplePayload = {
   text: string;
   dropped_characters?: string[];
   error?: string;
+  // Arithmetic fine-tuning only: whether this answer is right, and how many
+  // of a fixed set of unseen problems the model answered at this step.
+  answer?: { target: number; format_ok: boolean; correct: boolean };
+  score?: { format: number; correct: number; total: number };
 };
 
 const REPLAY_STEP_MS = 1500;
@@ -28,8 +32,11 @@ const REPLAY_STEP_MS = 1500;
  */
 export default function SampleTimeline({
   samples,
+  renderExtras,
 }: {
   samples: SamplePayload[];
+  // Something to show with every sample, such as a score.
+  renderExtras?: (sample: SamplePayload) => ReactNode;
 }) {
   // null means "follow the newest sample".
   const [pinned, setPinned] = useState<number | null>(null);
@@ -137,6 +144,7 @@ export default function SampleTimeline({
               visibility: i === index ? "visible" : "hidden",
             }}
           >
+            {renderExtras?.(sample)}
             {sample.error ? (
               <p style={{ fontSize: "1.25rem", margin: 0 }}>{sample.error}</p>
             ) : (

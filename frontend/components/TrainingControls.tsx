@@ -1,6 +1,7 @@
 "use client";
 
 import { JobStatus } from "../lib/api";
+import ProgressStatus from "./ProgressStatus";
 
 type TrainingControlsProps = {
   job: JobStatus | null;
@@ -15,6 +16,9 @@ type TrainingControlsProps = {
   onPrimary: () => void;
   onStep: () => void;
   onReset?: () => void;
+  // Replace the primary button's usual label, e.g. "Start" for a loaded RL model.
+  primaryLabel?: string;
+  resetLabel?: string;
 };
 
 export default function TrainingControls({
@@ -30,9 +34,13 @@ export default function TrainingControls({
   onPrimary,
   onStep,
   onReset,
+  primaryLabel: primaryLabelOverride,
+  resetLabel = "Stop / Reset",
 }: TrainingControlsProps) {
   const primaryLabel = isCreating
     ? "Initializing..."
+    : primaryLabelOverride
+    ? primaryLabelOverride
     : !job
     ? startLabel
     : isRunning
@@ -62,25 +70,13 @@ export default function TrainingControls({
             style={{ marginLeft: "auto" }}
             title="Stop training and reset all state"
           >
-            Stop / Reset
+            {resetLabel}
           </button>
         )}
       </div>
 
       {disabled && disabledReason && <p className="badge demo-badge">{disabledReason}</p>}
-      {job && (
-        <>
-          <div className="flex-between" style={{ marginBottom: 8 }}>
-            <span className="badge">{job.status}</span>
-            <span className="badge">
-              {job.iter} / {job.max_iters}
-            </span>
-          </div>
-          <div className="progress">
-            <span style={{ width: `${progress * 100}%` }} />
-          </div>
-        </>
-      )}
+      {job && <ProgressStatus status={job.status} done={job.iter} total={job.max_iters} fraction={progress} />}
 
       {error && <p style={{ color: "#b42318" }}>{error}</p>}
     </div>

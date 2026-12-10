@@ -10,6 +10,8 @@ import SideNav from "../../components/SideNav";
 import StatCard from "../../components/StatCard";
 import TokenSegments from "../../components/TokenSegments";
 import TrainingControls from "../../components/TrainingControls";
+import { SamplePayload } from "../../components/SampleTimeline";
+import SamplesPanel, { SampleSettings } from "../../components/SamplesPanel";
 import ModelConfigSummary from "../../components/ModelConfigSummary";
 import GradientChart from "../../components/GradientChart";
 import LossLandscape3D from "../../components/LossLandscape3D";
@@ -29,6 +31,7 @@ import MarkdownBlock from "../../components/MarkdownBlock";
 import { finetuneEquations, loraEquations } from "../../lib/equations";
 import { formatDuration, formatTimestamp, formatCheckpointTimestamp } from "../../lib/time";
 import { useDemoMode } from "../../lib/demo";
+import { ArithmeticLengths, rlNewTokensLimit, sftLengthLimit } from "../../lib/arithmetic";
 
 type MetricsPayload = {
   loss?: number;
@@ -44,6 +47,9 @@ type MetricsPayload = {
   trajectory?: { x: number; y: number; loss?: number };
 };
 
+// An empty prompt means the dataset's own fixed question.
+const defaultSampleSettings: SampleSettings = { prompt: "", interval: 250, max_new_tokens: 60 };
+
 // The log panel shows the newest lines only, so a long run can't fill the page.
 const MAX_LOG_LINES = 300;
 
@@ -55,6 +61,7 @@ const finetuneSections = [
   { id: "understand", label: "Understand" },
   { id: "train", label: "Train" },
   { id: "metrics", label: "Metrics" },
+  { id: "samples", label: "Samples" },
   { id: "dynamics", label: "Dynamics" },
   { id: "inspect-batch", label: "Inspect batch" },
   { id: "eval-history", label: "Eval history" },
@@ -66,6 +73,8 @@ export default function FinetunePage() {
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [selectedCheckpoint, setSelectedCheckpoint] = useState<string>("");
   const [checkpointConfig, setCheckpointConfig] = useState<Record<string, number | string | boolean> | null>(null);
+  // How many tokens the arithmetic task takes with this checkpoint's tokenizer.
+  const [arithmeticLengths, setArithmeticLengths] = useState<ArithmeticLengths | null>(null);
   const [method, setMethod] = useState<"full" | "lora">("full");
   const [loraConfig, setLoraConfig] = useState({
     lora_rank: 8,
@@ -98,6 +107,10 @@ export default function FinetunePage() {
   const [metricsHistory, setMetricsHistory] = useState<MetricsPayload[]>([]);
   const [evalHistory, setEvalHistory] = useState<Record<string, number>[]>([]);
   const [logs, setLogs] = useState<string[]>([]);
+  const [sampleSettings, setSampleSettings] = useState<SampleSettings>(defaultSampleSettings);
+  const [samples, setSamples] = useState<SamplePayload[]>([]);
+  // The question a bundled dataset's samples complete when the prompt is left empty.
+  const [datasetPrompt, setDatasetPrompt] = useState("");
   const [snippets, setSnippets] = useState<CodeSnippet[]>([]);
   const [snippetsLoading, setSnippetsLoading] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
@@ -127,14 +140,45 @@ export default function FinetunePage() {
   useEffect(() => {
     if (!selectedCheckpoint) {
       setCheckpointConfig(null);
+      setArithmeticLengths(null);
       return;
     }
-    fetchJson<{ cfg: Record<string, number | string | boolean> }>(
+    fetchJson<{ cfg: Record<string, number | string | boolean>; arithmetic?: ArithmeticLengths }>(
       `/api/checkpoints/${encodeURIComponent(selectedCheckpoint)}`
     )
-      .then((data) => setCheckpointConfig(data.cfg))
+      .then((data) => {
+        setCheckpointConfig(data.cfg);
+        setArithmeticLengths(data.arithmetic ?? null);
+      })
       .catch((err) => setError(readApiError(err)));
   }, [selectedCheckpoint]);
+
+  // With the arithmetic dataset, set Max Length to fit the longest problem
+  // and its answer with this checkpoint's tokenizer. Once per choice of
+  // checkpoint, so a value typed in afterwards is kept; a run being shown
+  // keeps the length it was started with.
+  const sftLimit = sftLengthLimit(arithmeticLengths);
+  const maxLengthSetFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (dataset !== "arithmetic") {
+      maxLengthSetFor.current = null;
+      return;
+    }
+    if (!sftLimit || job || maxLengthSetFor.current === selectedCheckpoint) return;
+    maxLengthSetFor.current = selectedCheckpoint;
+    setMaxLength(sftLimit.suggested);
+    // A sample needs room for one whole answer; it stops at the closing tag.
+    const answerLimit = rlNewTokensLimit(arithmeticLengths, arithmeticLengths?.sft_digits ?? 3);
+    if (answerLimit) setSampleSettings((prev) => ({ ...prev, max_new_tokens: answerLimit.suggested }));
+  }, [dataset, sftLimit?.suggested, selectedCheckpoint, job]);
+
+  useEffect(() => {
+    if (isDemo) return;
+    fetchJson<{ prompt: string }>(`/api/finetune/sample-prompt?dataset=${dataset}`)
+      .then((data) => setDatasetPrompt(data.prompt))
+      .catch(() => setDatasetPrompt(""));
+  }, [dataset, isDemo]);
+  const maxLengthTooShort = dataset === "arithmetic" && !dataFile && sftLimit && maxLength < sftLimit.needed;
 
   useEffect(() => {
     if (!dataFile) {
@@ -186,10 +230,13 @@ export default function FinetunePage() {
       lora_target_modules: settings.lora_target_modules ?? prev.lora_target_modules,
     }));
     if (settings.max_length) setMaxLength(settings.max_length);
+    // Keep the run's own max length rather than resetting it to fit.
+    maxLengthSetFor.current = settings.checkpoint_id;
     if (settings.training) setTrainingParams((prev) => ({ ...prev, ...settings.training }));
     if (typeof settings.auto_start === "boolean") setAutoStart(settings.auto_start);
     if (settings.dataset === "default" || settings.dataset === "arithmetic") setDataset(settings.dataset);
     setRunUploadedFile(settings.uploaded_file ?? null);
+    setSampleSettings(settings.sampling ?? { ...defaultSampleSettings, interval: 0 });
   };
 
   // Rebuild the page from the job's whole history (sent first on every
@@ -208,6 +255,7 @@ export default function FinetunePage() {
         .map((p) => ({ x: p.trajectory!.x, y: p.trajectory!.y, loss: p.loss }))
     );
     setEvalHistory(snapshot.evals ?? []);
+    setSamples(snapshot.samples ?? []);
     setLogs(((snapshot.logs ?? []) as string[]).slice().reverse().slice(0, MAX_LOG_LINES));
     applyRunSettings(snapshot.settings);
   };
@@ -251,6 +299,9 @@ export default function FinetunePage() {
       const train = payload.train_loss?.toFixed?.(4) ?? "-";
       const val = payload.val_loss?.toFixed?.(4) ?? "-";
       setLogs((prev) => [withTimestamp(`Eval @ ${iter}: train ${train}, val ${val}`), ...prev].slice(0, MAX_LOG_LINES));
+    }
+    if (type === "sample") {
+      setSamples((prev) => [...prev, payload as SamplePayload]);
     }
     if (type === "checkpoint") {
       setLogs((prev) => [withTimestamp(`Checkpoint saved at ${payload.iter}`), ...prev].slice(0, MAX_LOG_LINES));
@@ -322,6 +373,7 @@ export default function FinetunePage() {
         auto_start: autoStart,
         mask_prompt: true,
         dataset,
+        sampling: sampleSettings,
       };
       const form = makeFormData(payload, dataFile || undefined, "data_file");
       const data = await fetchJson<JobStatus>("/api/finetune/jobs", {
@@ -335,6 +387,7 @@ export default function FinetunePage() {
       setLogs([]);
       setMetricsHistory([]);
       setEvalHistory([]);
+      setSamples([]);
       setInspectData(null);
       setAttention([]);
       setActiveLayerGrads([]);
@@ -403,6 +456,7 @@ export default function FinetunePage() {
     setMetrics(null);
     setMetricsHistory([]);
     setEvalHistory([]);
+    setSamples([]);
     setLogs([]);
     setInspectData(null);
     setAttention([]);
@@ -692,7 +746,7 @@ export default function FinetunePage() {
                 setDataset("arithmetic");
                 // A small model needs a much higher learning rate and bigger
                 // batches than the defaults to learn addition in a few minutes.
-                setMaxLength(32);
+                // Max Length is set from the tokenizer, above.
                 setTrainingParams((prev) => ({
                   ...prev,
                   batch_size: 32,
@@ -714,12 +768,18 @@ export default function FinetunePage() {
               <code>&lt;answer&gt;7 7&lt;/answer&gt;</code>. Numbers are written one digit at a time so each
               digit gets its own token. This teaches the format the <b>RL</b> tab rewards.
               Choosing it also sets the hyperparameters below to values that work (batch 32, learning rate 3e-4,
-              3,000 steps), and saves a checkpoint every 500 steps. Accuracy usually jumps between steps 2,000 and
+              3,000 steps), sets Max Length to fit the longest problem and its answer
+              {sftLimit ? ` (${sftLimit.needed} tokens with this tokenizer, so ${sftLimit.suggested})` : ""}, and
+              saves a checkpoint every 500 steps. Accuracy usually jumps between steps 2,000 and
               3,000, so an intermediate checkpoint leaves RL more room to improve. Needs a checkpoint whose
               tokenizer can write the arithmetic prompt: the GPT-2 (tiktoken) tokenizer, or a character tokenizer
               pre-trained with <b>Symbols for sums</b> ticked.
             </p>
           )}
+          {dataset === "arithmetic" && !dataFile && arithmeticLengths?.problem && (
+            <p className="run-note is-warning">{arithmeticLengths.problem}</p>
+          )}
+          {maxLengthTooShort && <MaxLengthWarning maxLength={maxLength} needed={sftLimit!.needed} />}
           <input
             type="file"
             accept=".csv"
@@ -797,6 +857,7 @@ export default function FinetunePage() {
                     value={maxLength}
                     onChange={(event) => setMaxLength(Number(event.target.value))}
                   />
+                  {maxLengthTooShort && <MaxLengthWarning maxLength={maxLength} needed={sftLimit!.needed} />}
                 </div>
               </div>
             </div>
@@ -980,6 +1041,34 @@ export default function FinetunePage() {
         </div>
       </section>
 
+      <section id="samples" className="section scroll-section">
+        <div className="section-title">
+          <h2>Samples</h2>
+          <p>What the model writes as it learns.</p>
+        </div>
+        <SamplesPanel
+          jobKind="finetune"
+          job={job}
+          samples={samples}
+          settings={sampleSettings}
+          onSettingsChange={setSampleSettings}
+          disabled={isDemo}
+          promptPlaceholder={dataFile ? "The first question in your file" : datasetPrompt}
+          note={
+            dataset === "arithmetic" && !dataFile ? (
+              <p style={{ color: "var(--ink-2)", marginBottom: 0 }}>
+                Leave the prompt empty to use a problem that training never sees. Each sample is marked right or wrong,
+                and each also scores the model on 32 more unseen problems, answering each once with its likeliest
+                tokens: <b>format</b> counts answers inside <code>&lt;answer&gt;</code> tags, <b>correct</b> counts
+                right sums. RL needs a model that gets some of them right.
+              </p>
+            ) : null
+          }
+          renderExtras={(sample) => <ArithmeticSampleExtras sample={sample} />}
+          onError={setError}
+        />
+      </section>
+
       <section id="dynamics" className="section scroll-section">
         <div className="section-title">
             <h2>Dynamics</h2>
@@ -1122,6 +1211,53 @@ export default function FinetunePage() {
         </div>
       </section>
       </div>
+    </div>
+  );
+}
+
+function MaxLengthWarning({ maxLength, needed }: { maxLength: number; needed: number }) {
+  return (
+    <p className="run-note is-warning" role="alert">
+      Max Length {maxLength} is too short. With this tokenizer the longest problem and its answer take {needed}{" "}
+      tokens, so training would cut the end off those answers and the model would never see a closing tag. Use at
+      least {needed}.
+    </p>
+  );
+}
+
+// 1234 -> "1 2 3 4", as the arithmetic prompts write numbers.
+const spell = (n: number) => (n < 0 ? "-" : "") + String(Math.abs(n)).split("").join(" ");
+
+/** The score and right/wrong mark that arithmetic samples carry; nothing for other datasets. */
+function ArithmeticSampleExtras({ sample }: { sample: SamplePayload }) {
+  const { score, answer } = sample;
+  if (!score && !answer) return null;
+  return (
+    <div style={{ marginBottom: 12 }}>
+      {score && (
+        <div
+          style={{ fontSize: "1.6rem", fontWeight: 700, fontVariantNumeric: "tabular-nums" }}
+          title={`${score.total} problems training never sees, each answered once`}
+        >
+          format {score.format}/{score.total} · correct {score.correct}/{score.total}
+        </div>
+      )}
+      {answer && (
+        <div
+          style={{
+            fontSize: "1.2rem",
+            fontWeight: 600,
+            marginTop: 4,
+            color: answer.correct ? "#4ade80" : "#f87171",
+          }}
+        >
+          {answer.correct
+            ? "✓ Right"
+            : answer.format_ok
+            ? `✗ Wrong: the answer is ${spell(answer.target)}`
+            : `✗ No <answer> tags: the answer is ${spell(answer.target)}`}
+        </div>
+      )}
     </div>
   );
 }

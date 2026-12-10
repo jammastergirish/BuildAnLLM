@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Literal
-
 from pydantic import BaseModel, Field
 
 
@@ -26,10 +24,25 @@ class RLRoundRequest(BaseModel):
     b: int | None = None
 
 
-class RLEvalRequest(BaseModel):
+class RLCheckRequest(BaseModel):
+    """The held-out check: unseen and training-pool problems, both models."""
+
     digits: int = Field(default=3, ge=1, le=4)
     samples: int = Field(default=4, ge=1, le=16)
     temperature: float = Field(default=1.0, ge=0.0, le=2.0)
     max_new_tokens: int = Field(default=16, ge=4, le=64)
-    which: Literal["policy", "ref"] = "policy"
-    held_out: bool = True
+
+
+class RLRunRequest(BaseModel):
+    """Start or resume training: rounds until `target` updates have been applied."""
+
+    target: int = Field(default=300, ge=1, le=100_000)
+    # Run the held-out check on unseen problems every this many updates; 0 is off.
+    auto_check_every: int = Field(default=0, ge=0)
+    round: RLRoundRequest = Field(default_factory=RLRoundRequest)
+
+
+class RLStepRequest(BaseModel):
+    """Apply exactly one update."""
+
+    round: RLRoundRequest = Field(default_factory=RLRoundRequest)

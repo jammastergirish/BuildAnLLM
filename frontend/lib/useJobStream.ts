@@ -13,6 +13,7 @@ const EVENT_TYPES = [
   "checkpoint",
   "log",
   "sample",
+  "check_progress",
   "done",
   "error",
 ] as const;

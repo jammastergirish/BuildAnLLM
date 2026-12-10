@@ -16,8 +16,8 @@ describe("job helpers", () => {
   it("describes progress for the header", () => {
     expect(describeJobProgress(job({}))).toBe("Training: step 9,000 of 30,000");
     expect(describeJobProgress(job({ status: "paused" }))).toBe("Training: step 9,000 of 30,000 (paused)");
-    expect(describeJobProgress(job({ kind: "rl", iter: 25, max_iters: null }))).toBe(
-      "Reinforcement learning: 25 updates"
+    expect(describeJobProgress(job({ kind: "rl", iter: 25, max_iters: 300 }))).toBe(
+      "Reinforcement learning: update 25 of 300"
     );
   });
 

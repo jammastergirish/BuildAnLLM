@@ -139,6 +139,9 @@ export default function LineChart({
               stroke={line.color}
               strokeWidth={2}
               dot={false}
+              // A series measured only now and then (e.g. every 50 updates)
+              // has gaps between its points; draw straight across them.
+              connectNulls
             />
           ))}
         </RechartsLineChart>

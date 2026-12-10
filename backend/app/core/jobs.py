@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from queue import Empty, Full, Queue
 from typing import Any
 
-from backend.app.services.samples import generate_sample
+from backend.app.services.samples import SampleExtras, generate_sample
 
 # A job is "active" while it can still train: it holds the machine and blocks
 # a second job from starting. Finished jobs stay viewable but are not active.
@@ -115,16 +115,30 @@ def free_device_memory() -> None:
 
 @dataclass
 class SampleSettings:
-    """What to write, and how often, while a pre-training job runs."""
+    """What to write, and how often, while a pre-training or fine-tuning job runs."""
 
     prompt: str
     interval: int
     max_new_tokens: int
+    # End each sample once it writes this, e.g. "</answer>".
+    stop: str | None = None
+    # Adds details to each sample, e.g. whether an arithmetic answer is right.
+    extras: SampleExtras | None = None
 
 
 @dataclass
 class TrainingJob:
-    """State for a training job (pretrain or finetune)."""
+    """State for a training job: pre-training, SFT, or RL (see RLJob).
+
+    A subclass changes what one step does, what it reports and what happens
+    at the end by overriding _train_step, _metrics_payload, _history_point,
+    _run_eval and _finish. Everything else (the thread, pause and resume, the
+    event stream and the history a reloaded page reads) is shared.
+    """
+
+    # Send every step's metrics to the page instead of at most one every
+    # PUBLISH_INTERVAL_S. For slow steps whose every point matters.
+    PUBLISH_EVERY_STEP = False
 
     job_id: str
     kind: str
@@ -244,12 +258,12 @@ class TrainingJob:
     def step_once(self, include_batch: bool = False) -> dict[str, Any]:
         with self.lock:
             step_start = time.time()
-            metrics = self.trainer.train_single_step()
+            metrics = self._train_step()
             self.step += 1
             self.last_metrics = metrics
             if self.started_at is None:
                 self.accumulated_time += time.time() - step_start
-            payload = _serialize_metrics(metrics, include_batch=include_batch)
+            payload = self._metrics_payload(metrics, include_batch=include_batch)
             payload["iter"] = self.step
             payload["max_iters"] = self.max_iters
             payload.update(self._timing_payload())
@@ -277,10 +291,10 @@ class TrainingJob:
                     time.sleep(0.1)
                     continue
                 with self.lock:
-                    metrics = self.trainer.train_single_step()
+                    metrics = self._train_step()
                     self.step += 1
                     self.last_metrics = metrics
-                    payload = _serialize_metrics(metrics, include_batch=False)
+                    payload = self._metrics_payload(metrics, include_batch=False)
                     payload["iter"] = self.step
                     payload["max_iters"] = self.max_iters
                     payload.update(self._timing_payload())
@@ -289,7 +303,12 @@ class TrainingJob:
                     self.kind, self.step, self.max_iters, metrics, payload
                 )
                 print(log_line, flush=True)
-                notable = sample is not None or self._eval_due() or self._save_due()
+                notable = (
+                    self.PUBLISH_EVERY_STEP
+                    or sample is not None
+                    or self._eval_due()
+                    or self._save_due()
+                )
                 self._progress(
                     payload, log_line, force=notable or self.step >= self.max_iters
                 )
@@ -297,15 +316,7 @@ class TrainingJob:
                     self._emit("sample", sample)
 
                 if self._eval_due():
-                    losses = self.trainer.estimate_loss()
-                    self._emit(
-                        "eval",
-                        {
-                            "iter": self.step,
-                            "train_loss": losses.get("train"),
-                            "val_loss": losses.get("val"),
-                        },
-                    )
+                    self._run_eval()
 
                 if self._save_due():
                     self.trainer.save_checkpoint(self.step)
@@ -319,6 +330,32 @@ class TrainingJob:
             self.status = "error"
             self._freeze_time()
             self._emit("error", {"message": self.error})
+
+    # ------------------------------------------------- what a subclass changes
+
+    def _train_step(self) -> dict[str, Any]:
+        """One training step. The caller holds self.lock."""
+        return self.trainer.train_single_step()
+
+    def _metrics_payload(self, metrics: dict[str, Any], include_batch: bool) -> dict[str, Any]:
+        """What the page gets for one step (iter and timing are added after)."""
+        return _serialize_metrics(metrics, include_batch=include_batch)
+
+    def _history_point(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """The part of a step's payload kept for a page that reattaches."""
+        return _curve_point(payload)
+
+    def _run_eval(self) -> None:
+        """Every eval_interval steps: measure the model and emit an "eval" event."""
+        losses = self.trainer.estimate_loss()
+        self._emit(
+            "eval",
+            {
+                "iter": self.step,
+                "train_loss": losses.get("train"),
+                "val_loss": losses.get("val"),
+            },
+        )
 
     def _finish(self) -> None:
         """Save the final checkpoint and mark the job complete. Hold self.lock."""
@@ -363,13 +400,12 @@ class TrainingJob:
         settings = self.sample_settings
         if settings is None:
             raise ValueError("This job was not set up to write samples")
+        model, tokenizer, device = self.trainer.model, self.trainer.tokenizer, self.trainer.device
         result = generate_sample(
-            self.trainer.model,
-            self.trainer.tokenizer,
-            self.trainer.device,
-            settings.prompt,
-            settings.max_new_tokens,
+            model, tokenizer, device, settings.prompt, settings.max_new_tokens, stop=settings.stop
         )
+        if settings.extras is not None and not result.get("error"):
+            result.update(settings.extras(model, tokenizer, device, result))
         return {
             "iter": self.step,
             "elapsed_time": self._elapsed_time(),
@@ -398,7 +434,7 @@ class TrainingJob:
     ) -> None:
         """Record one step's metrics; send them to pages at most every PUBLISH_INTERVAL_S."""
         with self._history_lock:
-            self._curve.add(payload["iter"], _curve_point(payload))
+            self._curve.add(payload["iter"], self._history_point(payload))
             self._last_metrics_payload = payload
             self._logs.append(log_line)
             now = time.time()

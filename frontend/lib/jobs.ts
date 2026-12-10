@@ -45,14 +45,14 @@ export async function stopJob(jobId?: string): Promise<void> {
   });
 }
 
-/** "Training: step 9,000 of 30,000", or for RL "Reinforcement learning: 25 updates". */
+/** "Training: step 9,000 of 30,000", or for RL "Reinforcement learning: update 25 of 300". */
 export function describeJobProgress(job: CurrentJob): string {
   const step = job.iter.toLocaleString("en-US");
-  if (job.kind === "rl") {
-    return `Reinforcement learning: ${step} update${job.iter === 1 ? "" : "s"}`;
-  }
   const total = job.max_iters ? ` of ${job.max_iters.toLocaleString("en-US")}` : "";
   const paused = job.status === "paused" ? " (paused)" : "";
+  if (job.kind === "rl") {
+    return `Reinforcement learning: update ${step}${total}${paused}`;
+  }
   return `Training: step ${step}${total}${paused}`;
 }
 

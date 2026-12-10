@@ -5,10 +5,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import LineChart from "../../components/LineChart";
 import MarkdownBlock from "../../components/MarkdownBlock";
 import ModelConfigSummary from "../../components/ModelConfigSummary";
+import ProgressStatus from "../../components/ProgressStatus";
 import RangeSlider from "../../components/RangeSlider";
 import SideNav from "../../components/SideNav";
 import StatCard from "../../components/StatCard";
-import { fetchJson, Checkpoint } from "../../lib/api";
+import TrainingControls from "../../components/TrainingControls";
+import { fetchJson, Checkpoint, JobStatus } from "../../lib/api";
+import { ArithmeticLengths, rlNewTokensLimit } from "../../lib/arithmetic";
 import { useDemoMode } from "../../lib/demo";
 import {
   CurrentJob,
@@ -20,6 +23,7 @@ import {
 } from "../../lib/jobs";
 import { grpoEquations } from "../../lib/equations";
 import { formatCheckpointTimestamp } from "../../lib/time";
+import { useJobStream } from "../../lib/useJobStream";
 import { useScrollSpy } from "../../lib/useScrollSpy";
 
 type Answer = {
@@ -67,23 +71,45 @@ type Session = {
   is_finetuned: boolean;
   example_prompt: string;
   example_answer: string;
+  eval_set_size: number;
 };
 
-type EvalResult = {
-  which: "policy" | "ref";
-  held_out: boolean;
-  format_rate: number;
-  correct_rate: number;
-  n: number;
-};
-
+// One update, as the job's history keeps it.
 type UpdatePoint = {
-  step: number;
+  iter: number;
   mean_reward: number;
   format_rate: number;
   correct_rate: number;
   kl: number;
 };
+
+// The automatic check on unseen problems, every N updates.
+type AutoCheck = {
+  iter: number;
+  correct_rate: number;
+  format_rate: number;
+  digits: number;
+  n_problems: number;
+};
+
+type CheckResult = {
+  which: "policy" | "ref";
+  held_out: boolean;
+  format_rate: number;
+  correct_rate: number;
+  n: number;
+  n_problems: number;
+};
+
+// A held-out check, with what it measured: when, and under which settings.
+type Check = {
+  step: number;
+  settings: { digits: number; samples: number; temperature: number; max_new_tokens: number };
+  eval_set_size: number;
+  results: CheckResult[];
+};
+
+type CheckProgress = { done: number; total: number; label: string };
 
 const rlSections = [
   { id: "checkpoint", label: "Checkpoint" },
@@ -100,6 +126,10 @@ const STAGE_LABEL: Record<string, string> = {
   sft: "Supervised fine-tuned (SFT)",
   rl: "RL",
 };
+
+const DEFAULT_TARGET = 300;
+const SUGGESTED_AUTO_CHECK_EVERY = 50;
+const CHECK_SAMPLES = 4;
 
 const noteStyle = {
   marginTop: 12,
@@ -127,12 +157,20 @@ function trailingMean(values: number[], i: number, window: number) {
   return slice.reduce((s, v) => s + v, 0) / slice.length;
 }
 
+const plural = (n: number, word: string) => `${n.toLocaleString("en-US")} ${word}${n === 1 ? "" : "s"}`;
+
 export default function RLPage() {
   const isDemo = useDemoMode();
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [selectedCheckpoint, setSelectedCheckpoint] = useState("");
+  // How many tokens the arithmetic task takes with the chosen checkpoint's tokenizer.
+  const [arithmeticLengths, setArithmeticLengths] = useState<ArithmeticLengths | null>(null);
+  // The loaded model is a job like a pre-training run: its id, and its status.
+  const [sessionId, setSessionId] = useState<string | null>(null);
   const [session, setSession] = useState<Session | null>(null);
+  const [job, setJob] = useState<JobStatus | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [learningRate, setLearningRate] = useState(3e-5);
@@ -142,94 +180,58 @@ export default function RLPage() {
   const [group, setGroup] = useState(8);
   const [temperature, setTemperature] = useState(1.0);
   const [maxNew, setMaxNew] = useState(16);
-  const [nUpdates, setNUpdates] = useState(25);
+  const [target, setTarget] = useState(DEFAULT_TARGET);
+  const [autoCheck, setAutoCheck] = useState(false);
+  const [autoCheckEvery, setAutoCheckEvery] = useState(SUGGESTED_AUTO_CHECK_EVERY);
   const [fixedA, setFixedA] = useState("");
   const [fixedB, setFixedB] = useState("");
 
+  // A request that holds the model: Sample only, Reset weights, Save, the check.
   const [busy, setBusy] = useState(false);
-  const [progress, setProgress] = useState<{
-    done: number;
-    total: number;
-    label: string;
-  } | null>(null);
-  const stopRef = useRef(false);
   const [latest, setLatest] = useState<RoundResult | null>(null);
   const [history, setHistory] = useState<UpdatePoint[]>([]);
-  const [evals, setEvals] = useState<EvalResult[]>([]);
+  const [autoChecks, setAutoChecks] = useState<AutoCheck[]>([]);
+  const [check, setCheck] = useState<Check | null>(null);
+  const [checkProgress, setCheckProgress] = useState<CheckProgress | null>(null);
+  const [checking, setChecking] = useState(false);
   const [savedPath, setSavedPath] = useState<string | null>(null);
   // A job of another kind (pre-training or SFT) that holds the machine.
   const [otherJob, setOtherJob] = useState<CurrentJob | null>(null);
-  // Set while restoring a session after a reload, so restoring the round
-  // settings doesn't throw away the held-out results measured under them.
-  const restoringRef = useRef(false);
 
   const { activeSection, setActiveSection } = useScrollSpy(rlSections);
 
-  // Scores taken under other settings are not comparable, so drop them.
-  useEffect(() => {
-    if (restoringRef.current) return;
-    setEvals([]);
-  }, [digits, temperature, maxNew]);
-
-  // On every visit, find the loaded session if there is one and rebuild the
-  // page from its history, so a reload carries on where it left off.
-  useEffect(() => {
-    if (isDemo) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const current = await fetchCurrentJob();
-        if (cancelled || !current) return;
-        if (current.kind !== "rl") {
-          if (current.active) setOtherJob(current);
-          return;
-        }
-        const snapshot = await fetchJson<Record<string, any>>(`/api/rl/sessions/${current.job_id}/snapshot`);
-        if (cancelled) return;
-        const load = snapshot.settings?.load ?? {};
-        const round = snapshot.settings?.round ?? {};
-        restoringRef.current = true;
-        if (load.checkpoint_id) setSelectedCheckpoint(load.checkpoint_id);
-        if (load.learning_rate) setLearningRate(load.learning_rate);
-        setBeta(round.beta ?? load.beta ?? 0.02);
-        if (round.digits) setDigits(round.digits);
-        if (round.group) setGroup(round.group);
-        if (round.problems) setProblems(round.problems);
-        if (round.temperature !== undefined) setTemperature(round.temperature);
-        if (round.max_new_tokens) setMaxNew(round.max_new_tokens);
-        setSession(snapshot.session);
-        setHistory(snapshot.updates ?? []);
-        setLatest(snapshot.latest_round ?? null);
-        setSavedPath(snapshot.saved_path ?? null);
-        // Only results measured under the restored settings are comparable.
-        const matching = ((snapshot.evals ?? []) as Array<EvalResult & { settings?: Record<string, any> }>).filter(
-          (e) =>
-            !e.settings ||
-            ((round.digits ?? digits) === e.settings.digits &&
-              (round.temperature ?? temperature) === e.settings.temperature &&
-              (round.max_new_tokens ?? maxNew) === e.settings.max_new_tokens)
-        );
-        const latestPerKind = new Map<string, EvalResult>();
-        matching.forEach((e) => latestPerKind.set(`${e.which}-${e.held_out}`, e));
-        setEvals(Array.from(latestPerKind.values()));
-        setTimeout(() => {
-          restoringRef.current = false;
-        }, 0);
-      } catch {
-        // Nothing to restore.
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDemo]);
+  const isRunning = job?.status === "running";
+  const isPaused = job?.status === "paused";
 
   useEffect(() => {
     fetchJson<{ checkpoints: Checkpoint[] }>("/api/checkpoints")
       .then((data) => setCheckpoints(data.checkpoints))
-      .catch((err) => setError((err as Error).message));
+      .catch((err) => setLoadError((err as Error).message));
   }, []);
+
+  useEffect(() => {
+    if (!selectedCheckpoint) {
+      setArithmeticLengths(null);
+      return;
+    }
+    fetchJson<{ arithmetic?: ArithmeticLengths }>(`/api/checkpoints/${encodeURIComponent(selectedCheckpoint)}`)
+      .then((data) => setArithmeticLengths(data.arithmetic ?? null))
+      .catch(() => setArithmeticLengths(null));
+  }, [selectedCheckpoint]);
+
+  // Max new tokens must hold a whole answer, closing tag included, and how
+  // many tokens that takes depends on the tokenizer and the number of digits.
+  // Set it whenever either changes; a value moved by hand afterwards is kept.
+  const maxNewLimit = rlNewTokensLimit(arithmeticLengths, digits);
+  const maxNewSetFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!maxNewLimit || isRunning) return;
+    const key = `${selectedCheckpoint}|${digits}`;
+    if (maxNewSetFor.current === key) return;
+    maxNewSetFor.current = key;
+    setMaxNew(maxNewLimit.suggested);
+  }, [maxNewLimit?.suggested, selectedCheckpoint, digits, isRunning]);
+  const maxNewTooFew = maxNewLimit !== null && maxNew < maxNewLimit.needed;
 
   // Fine-tuned checkpoints first: the RL tab expects a model that has already
   // learned the answer format.
@@ -241,6 +243,104 @@ export default function RLPage() {
       .sort((a, b) => rank(a) - rank(b) || b.mtime - a.mtime);
   }, [checkpoints]);
 
+  const clearRun = () => {
+    setLatest(null);
+    setHistory([]);
+    setAutoChecks([]);
+    setCheck(null);
+    setCheckProgress(null);
+    setSavedPath(null);
+  };
+
+  const forgetSession = () => {
+    setSessionId(null);
+    setSession(null);
+    setJob(null);
+    clearRun();
+  };
+
+  // Rebuild the page from the job's whole history (sent first on every
+  // connection, so this also restores the page after a reload or a drop).
+  const applySnapshot = (snap: Record<string, any>) => {
+    const load = snap.settings?.load ?? {};
+    const round = snap.settings?.round;
+    if (load.checkpoint_id) setSelectedCheckpoint(load.checkpoint_id);
+    if (load.learning_rate) setLearningRate(load.learning_rate);
+    setBeta(round?.beta ?? load.beta ?? 0.02);
+    if (round) {
+      setDigits(round.digits);
+      setGroup(round.group);
+      setProblems(round.problems);
+      setTemperature(round.temperature);
+      setMaxNew(round.max_new_tokens);
+      // Keep the run's own max new tokens rather than resetting it to fit.
+      maxNewSetFor.current = `${load.checkpoint_id}|${round.digits}`;
+    }
+    if (snap.settings?.target) setTarget(snap.settings.target);
+    if (snap.settings?.auto_check_every) {
+      setAutoCheck(true);
+      setAutoCheckEvery(snap.settings.auto_check_every);
+    }
+    setSession(snap.session ?? null);
+    setJob(snap.job ?? null);
+    setHistory(snap.metrics ?? []);
+    setLatest(snap.latest_round ?? null);
+    setAutoChecks(snap.evals ?? []);
+    setCheck(snap.check ?? null);
+    setCheckProgress(snap.check_progress ?? null);
+    setSavedPath(snap.saved_path ?? null);
+  };
+
+  const handleJobEvent = (type: string, payload: any) => {
+    if (type === "snapshot") {
+      applySnapshot(payload);
+    } else if (type === "status") {
+      setJob((prev) => (prev ? { ...prev, ...payload } : payload));
+    } else if (type === "metrics") {
+      const { round, ...point } = payload;
+      setLatest(round);
+      setHistory((prev) => {
+        const last = prev[prev.length - 1]?.iter ?? 0;
+        return point.iter > last ? [...prev, point as UpdatePoint] : prev;
+      });
+      setJob((prev) => (prev ? { ...prev, iter: point.iter, max_iters: point.max_iters } : prev));
+    } else if (type === "eval") {
+      setAutoChecks((prev) => [...prev, payload as AutoCheck]);
+    } else if (type === "check_progress") {
+      setCheckProgress(payload.finished ? null : payload);
+    } else if (type === "done") {
+      // Stopped, perhaps from another tab: the model is gone.
+      if (payload?.status === "canceled") forgetSession();
+    } else if (type === "error") {
+      setError(payload?.message || "Reinforcement learning error");
+    }
+  };
+
+  const { status: streamStatus } = useJobStream(
+    sessionId ? `/api/rl/sessions/${sessionId}/events` : undefined,
+    handleJobEvent
+  );
+
+  // On every visit, find the loaded model if there is one; its event stream
+  // then rebuilds the page, so a reload carries on where it left off.
+  useEffect(() => {
+    if (isDemo) return;
+    let cancelled = false;
+    fetchCurrentJob()
+      .then((current) => {
+        if (cancelled || !current) return;
+        if (current.kind === "rl") {
+          setSessionId(current.job_id);
+        } else if (current.active) {
+          setOtherJob(current);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isDemo]);
+
   const post = <T,>(path: string, body: object = {}) =>
     fetchJson<T>(path, {
       method: "POST",
@@ -248,22 +348,16 @@ export default function RLPage() {
       body: JSON.stringify(body),
     });
 
-  const readError = readApiError;
-
-  // Unload the session: frees both copies of the model on the server.
+  // Unload the model: frees both copies of it on the server.
   const unloadModel = async () => {
-    if (!session) return;
+    if (!sessionId) return;
     setBusy(true);
     try {
-      await stopJob(session.session_id);
+      await stopJob(sessionId);
     } catch (err) {
-      setError(readError(err));
+      setError(readApiError(err));
     } finally {
-      setSession(null);
-      setLatest(null);
-      setHistory([]);
-      setEvals([]);
-      setSavedPath(null);
+      forgetSession();
       setBusy(false);
     }
   };
@@ -271,12 +365,9 @@ export default function RLPage() {
   const loadModel = async () => {
     if (!selectedCheckpoint) return;
     setLoading(true);
+    setLoadError(null);
     setError(null);
-    setSession(null);
-    setLatest(null);
-    setHistory([]);
-    setEvals([]);
-    setSavedPath(null);
+    forgetSession();
     try {
       const data = await post<Session>("/api/rl/sessions", {
         checkpoint_id: selectedCheckpoint,
@@ -285,8 +376,9 @@ export default function RLPage() {
       });
       setOtherJob(null);
       setSession(data);
+      setSessionId(data.session_id);
     } catch (err) {
-      setError(readError(err));
+      setLoadError(readApiError(err));
       fetchCurrentJob()
         .then((current) => setOtherJob(current && current.kind !== "rl" && current.active ? current : null))
         .catch(() => {});
@@ -295,152 +387,147 @@ export default function RLPage() {
     }
   };
 
-  const roundBody = (train: boolean) => {
-    const body: Record<string, unknown> = {
-      train,
-      digits,
-      group,
-      problems,
-      max_new_tokens: maxNew,
-      temperature,
-      beta,
-    };
-    if (!train && fixedA !== "" && fixedB !== "") {
-      body.a = Number(fixedA);
-      body.b = Number(fixedB);
-    }
-    return body;
-  };
+  const roundSettings = () => ({
+    digits,
+    group,
+    problems,
+    max_new_tokens: maxNew,
+    temperature,
+    beta,
+  });
 
-  const runRounds = async (train: boolean, count: number) => {
-    if (!session) return;
-    setBusy(true);
+  // What Start, Resume and Step send: the settings for the next rounds.
+  const runBody = () => ({
+    target,
+    auto_check_every: autoCheck ? autoCheckEvery : 0,
+    round: roundSettings(),
+  });
+
+  const startOrPause = async () => {
+    if (!sessionId) return;
     setError(null);
-    stopRef.current = false;
     try {
-      for (let i = 0; i < count; i += 1) {
-        if (stopRef.current) break;
-        setProgress({
-          done: i,
-          total: count,
-          label: train ? `update ${i + 1} of ${count}` : "sampling",
-        });
-        const result = await post<RoundResult>(
-          `/api/rl/sessions/${session.session_id}/round`,
-          roundBody(train),
-        );
-        setLatest(result);
-        if (result.trained && result.update) {
-          const point: UpdatePoint = {
-            step: result.step,
-            mean_reward: result.mean_reward,
-            format_rate: result.format_rate,
-            correct_rate: result.correct_rate,
-            kl: result.update.kl,
-          };
-          setHistory((prev) => [...prev, point]);
-        }
+      if (isRunning) {
+        await post(`/api/rl/sessions/${sessionId}/pause`);
+      } else {
+        await post(`/api/rl/sessions/${sessionId}/run`, runBody());
       }
     } catch (err) {
-      setError(readError(err));
-    } finally {
-      setBusy(false);
-      setProgress(null);
+      setError(readApiError(err));
     }
   };
 
-  const resetWeights = async () => {
-    if (!session) return;
-    setBusy(true);
+  // Exactly one update. Its result arrives as an event, like a running update's.
+  const stepOnce = async () => {
+    if (!sessionId) return;
+    setError(null);
     try {
-      await post(`/api/rl/sessions/${session.session_id}/reset`);
-      setHistory([]);
-      setLatest(null);
-      setEvals((prev) => prev.filter((e) => e.which === "ref"));
+      await post(`/api/rl/sessions/${sessionId}/step`, runBody());
     } catch (err) {
-      setError(readError(err));
+      setError(readApiError(err));
+    }
+  };
+
+  const withBusy = async (action: () => Promise<void>) => {
+    if (!sessionId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+    } catch (err) {
+      setError(readApiError(err));
     } finally {
       setBusy(false);
     }
   };
 
-  const saveCheckpoint = async () => {
-    if (!session) return;
-    setBusy(true);
-    try {
-      const data = await post<{ path: string }>(
-        `/api/rl/sessions/${session.session_id}/save`,
-      );
+  const sampleOnly = () =>
+    withBusy(async () => {
+      const body: Record<string, unknown> = { ...roundSettings(), train: false };
+      if (fixedA !== "" && fixedB !== "") {
+        body.a = Number(fixedA);
+        body.b = Number(fixedB);
+      }
+      setLatest(await post<RoundResult>(`/api/rl/sessions/${sessionId}/sample`, body));
+    });
+
+  const resetWeights = () =>
+    withBusy(async () => {
+      await post(`/api/rl/sessions/${sessionId}/reset`);
+      clearRun();
+      setJob((prev) => (prev ? { ...prev, iter: 0 } : prev));
+    });
+
+  const saveCheckpoint = () =>
+    withBusy(async () => {
+      const data = await post<{ path: string }>(`/api/rl/sessions/${sessionId}/save`);
       setSavedPath(data.path);
-      const list = await fetchJson<{ checkpoints: Checkpoint[] }>(
-        "/api/checkpoints",
-      );
+      const list = await fetchJson<{ checkpoints: Checkpoint[] }>("/api/checkpoints");
       setCheckpoints(list.checkpoints);
-    } catch (err) {
-      setError(readError(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
+  // Both models, unseen and training-pool problems, in one request. The bar
+  // fills from the progress the server sends as it scores each answer.
   const runHeldOut = async () => {
-    if (!session) return;
-    setBusy(true);
+    if (!sessionId) return;
+    setChecking(true);
     setError(null);
-    // The frozen starting model never changes, so measure it only once.
-    const haveRef = (heldOut: boolean) =>
-      evals.some((e) => e.which === "ref" && e.held_out === heldOut);
-    const jobs: { which: "policy" | "ref"; held_out: boolean }[] = [];
-    for (const heldOut of [true, false]) {
-      if (!haveRef(heldOut)) jobs.push({ which: "ref", held_out: heldOut });
-      jobs.push({ which: "policy", held_out: heldOut });
-    }
-    const results = evals.filter((e) => e.which === "ref");
     try {
-      for (let i = 0; i < jobs.length; i += 1) {
-        const job = jobs[i];
-        setProgress({
-          done: i,
-          total: jobs.length,
-          label: `${job.which === "ref" ? "starting model" : "current model"}, ${job.held_out ? "unseen" : "training"} problems`,
-        });
-        const r = await post<EvalResult>(
-          `/api/rl/sessions/${session.session_id}/evaluate`,
-          {
-            digits,
-            samples: 4,
-            temperature,
-            max_new_tokens: maxNew,
-            ...job,
-          },
-        );
-        results.push(r);
-      }
-      setEvals(results);
+      setCheck(
+        await post<Check>(`/api/rl/sessions/${sessionId}/check`, {
+          digits,
+          samples: CHECK_SAMPLES,
+          temperature,
+          max_new_tokens: maxNew,
+        })
+      );
     } catch (err) {
-      setError(readError(err));
+      setError(readApiError(err));
     } finally {
-      setBusy(false);
-      setProgress(null);
+      setChecking(false);
+      setCheckProgress(null);
     }
   };
 
-  const findEval = (which: "policy" | "ref", heldOut: boolean) =>
-    evals.find((e) => e.which === which && e.held_out === heldOut);
+  const findResult = (which: "policy" | "ref", heldOut: boolean) =>
+    check?.results.find((r) => r.which === which && r.held_out === heldOut);
 
   const chartData = useMemo(() => {
     const correct = history.map((h) => h.correct_rate);
     const fmt = history.map((h) => h.format_rate);
+    const unseen = new Map(autoChecks.map((c) => [c.iter, c.correct_rate]));
     return history.map((h, i) => ({
-      step: h.step,
+      step: h.iter,
       correct: correct[i],
       correct_avg: trailingMean(correct, i, 10),
       formatted_avg: trailingMean(fmt, i, 10),
       kl: h.kl,
+      ...(unseen.has(h.iter) ? { unseen: unseen.get(h.iter)! } : {}),
     }));
-  }, [history]);
+  }, [history, autoChecks]);
 
-  const disabled = isDemo || !session || busy;
+  const updatesApplied = job?.iter ?? 0;
+  const progress = job && job.max_iters ? Math.min(job.iter / job.max_iters, 1) : 0;
+  // Buttons that need the model to themselves: not while it trains.
+  const disabled = isDemo || !sessionId || busy || isRunning;
+  const checkRunning = checking || checkProgress !== null;
+
+  // Whether the table still describes the model as it is now.
+  const updatesSinceCheck = check ? updatesApplied - check.step : 0;
+  const checkSettingsMatch =
+    check !== null &&
+    check.settings.digits === digits &&
+    check.settings.temperature === temperature &&
+    check.settings.max_new_tokens === maxNew;
+  const checkStale = check !== null && (updatesSinceCheck !== 0 || !checkSettingsMatch);
+  const staleReason =
+    updatesSinceCheck > 0
+      ? `run before the last ${plural(updatesSinceCheck, "update")}`
+      : updatesSinceCheck < 0
+      ? "run before the weights were reset"
+      : "run with different settings";
+  const unseenCount = findResult("ref", true)?.n_problems ?? findResult("policy", true)?.n_problems;
+  const poolCount = findResult("ref", false)?.n_problems ?? findResult("policy", false)?.n_problems;
 
   return (
     <div className="page-with-nav">
@@ -476,7 +563,7 @@ export default function RLPage() {
               <select
                 value={selectedCheckpoint}
                 onChange={(event) => setSelectedCheckpoint(event.target.value)}
-                disabled={busy || loading || Boolean(session)}
+                disabled={busy || loading || Boolean(sessionId)}
               >
                 <option value="">Select checkpoint</option>
                 {sortedCheckpoints.map((ckpt) => (
@@ -491,7 +578,7 @@ export default function RLPage() {
                   </option>
                 ))}
               </select>
-              {session ? (
+              {sessionId ? (
                 <button
                   className="secondary"
                   onClick={unloadModel}
@@ -515,7 +602,7 @@ export default function RLPage() {
                 Demo mode: RL training disabled.
               </p>
             )}
-            {!session && otherJob && (
+            {!sessionId && otherJob && (
               <p className="run-note">
                 {JOB_KIND_LABELS[otherJob.kind]} is using the machine ({describeJobProgress(otherJob)}). Stop it on{" "}
                 <Link href={otherJob.page} className="text-link">
@@ -524,14 +611,10 @@ export default function RLPage() {
                 before loading a model here.
               </p>
             )}
-            {error && (
-              <p
-                
-                style={errorStyle}
-              >
-                {error}
-              </p>
+            {!sessionId && arithmeticLengths?.problem && (
+              <p style={errorStyle}>{arithmeticLengths.problem}</p>
             )}
+            {loadError && <p style={errorStyle}>{loadError}</p>}
             {session && (
               <div style={{ marginTop: 16 }}>
                 <ModelConfigSummary
@@ -567,76 +650,87 @@ export default function RLPage() {
             <p>What it trains on, and how hard it pushes.</p>
           </div>
           <div className="card">
-            <div className="grid-2">
-              <RangeSlider
-                label="Digits per number"
-                value={digits}
-                min={1}
-                max={4}
-                onChange={setDigits}
-                valueLabel={`up to ${digits}`}
-              />
-              <RangeSlider
-                label="Problems per update"
-                value={problems}
-                min={1}
-                max={16}
-                onChange={setProblems}
-                valueLabel={String(problems)}
-              />
-              <RangeSlider
-                label="Answers per problem (group size G)"
-                value={group}
-                min={2}
-                max={16}
-                onChange={setGroup}
-                valueLabel={String(group)}
-              />
-              <RangeSlider
-                label="Temperature"
-                value={temperature}
-                min={0.3}
-                max={1.6}
-                step={0.05}
-                onChange={setTemperature}
-                valueLabel={temperature.toFixed(2)}
-              />
-              <RangeSlider
-                label={
-                  <>
-                    KL penalty (<span style={{ textTransform: "none" }}>β</span>)
-                  </>
-                }
-                value={beta}
-                min={0}
-                max={0.2}
-                step={0.005}
-                onChange={setBeta}
-                valueLabel={beta.toFixed(3)}
-              />
-              <RangeSlider
-                label="Max new tokens"
-                value={maxNew}
-                min={8}
-                max={48}
-                step={2}
-                onChange={setMaxNew}
-                valueLabel={String(maxNew)}
-              />
-              <div>
-                <label>Learning rate (applies when you load)</label>
-                <select
-                  value={learningRate}
-                  onChange={(e) => setLearningRate(Number(e.target.value))}
-                  disabled={Boolean(session)}
-                >
-                  <option value={1e-5}>1e-5</option>
-                  <option value={3e-5}>3e-5 (default)</option>
-                  <option value={1e-4}>1e-4</option>
-                  <option value={3e-4}>3e-4 (watch it collapse)</option>
-                </select>
+            <fieldset disabled={isRunning} style={{ border: 0, padding: 0, margin: 0 }}>
+              <div className="grid-2">
+                <RangeSlider
+                  label="Digits per number"
+                  value={digits}
+                  min={1}
+                  max={4}
+                  onChange={setDigits}
+                  valueLabel={`up to ${digits}`}
+                />
+                <RangeSlider
+                  label="Problems per update"
+                  value={problems}
+                  min={1}
+                  max={16}
+                  onChange={setProblems}
+                  valueLabel={String(problems)}
+                />
+                <RangeSlider
+                  label="Answers per problem (group size G)"
+                  value={group}
+                  min={2}
+                  max={16}
+                  onChange={setGroup}
+                  valueLabel={String(group)}
+                />
+                <RangeSlider
+                  label="Temperature"
+                  value={temperature}
+                  min={0.3}
+                  max={1.6}
+                  step={0.05}
+                  onChange={setTemperature}
+                  valueLabel={temperature.toFixed(2)}
+                />
+                <RangeSlider
+                  label={
+                    <>
+                      KL penalty (<span style={{ textTransform: "none" }}>β</span>)
+                    </>
+                  }
+                  value={beta}
+                  min={0}
+                  max={0.2}
+                  step={0.005}
+                  onChange={setBeta}
+                  valueLabel={beta.toFixed(3)}
+                />
+                <div>
+                  <RangeSlider
+                    label="Max new tokens"
+                    value={maxNew}
+                    min={8}
+                    max={48}
+                    step={2}
+                    onChange={setMaxNew}
+                    valueLabel={String(maxNew)}
+                  />
+                  {maxNewTooFew && (
+                    <p className="run-note is-warning" role="alert">
+                      {maxNew} tokens is too few. With this tokenizer a whole answer with numbers of up to {digits}{" "}
+                      digits takes {maxNewLimit!.needed} tokens, closing tag included, so answers get cut off before
+                      the tag and score as unformatted. Use at least {maxNewLimit!.needed}.
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <label>Learning rate (applies when you load)</label>
+                  <select
+                    value={learningRate}
+                    onChange={(e) => setLearningRate(Number(e.target.value))}
+                    disabled={Boolean(sessionId)}
+                  >
+                    <option value={1e-5}>1e-5</option>
+                    <option value={3e-5}>3e-5 (default)</option>
+                    <option value={1e-4}>1e-4</option>
+                    <option value={3e-4}>3e-4 (watch it collapse)</option>
+                  </select>
+                </div>
               </div>
-            </div>
+            </fieldset>
             <p style={{ marginBottom: 0 }}>
               <b>Problems per update</b> matters more than it looks. With one
               problem per update, the gradient is mostly noise: the optimiser
@@ -644,6 +738,11 @@ export default function RLPage() {
               drifts without improving. Averaging over eight problems lets the
               signal through. Try 1 and watch the drift climb while accuracy
               goes nowhere.
+            </p>
+            <p style={{ marginBottom: 0 }}>
+              <b>Max new tokens</b> is set to fit the longest answer with this
+              checkpoint&apos;s tokenizer, and again when you change the digits.
+              Settings are fixed while training runs; pause to change them.
             </p>
           </div>
         </section>
@@ -696,63 +795,84 @@ export default function RLPage() {
         <section id="train" className="section scroll-section">
           <div className="section-title">
             <h2>Train</h2>
-            <p>One update at a time, so you can watch each one.</p>
+            <p>Run until the target, or one update at a time with Step.</p>
           </div>
+          <TrainingControls
+            job={job}
+            isRunning={isRunning}
+            isPaused={isPaused}
+            disabled={isDemo || !sessionId}
+            disabledReason={
+              isDemo ? "Demo mode: RL training disabled." : !sessionId ? "Load a checkpoint above to train it." : undefined
+            }
+            progress={progress}
+            startLabel="Start"
+            primaryLabel={isPaused && updatesApplied === 0 ? "Start" : undefined}
+            error={error}
+            onPrimary={startOrPause}
+            onStep={stepOnce}
+            onReset={unloadModel}
+            resetLabel="Stop / Unload"
+          />
+          {streamStatus === "reconnecting" && (
+            <p className="run-note is-warning">Lost the connection to the server. Reconnecting…</p>
+          )}
+          {isPaused && job && updatesApplied > 0 && updatesApplied >= job.max_iters && (
+            <p className="run-note">
+              Reached the target of {plural(job.max_iters, "update")}. The model is still loaded: raise the target and
+              press Resume to train further, or Step, check or save it.
+            </p>
+          )}
           <div className="card">
+            <div className="grid-2">
+              <div>
+                <label htmlFor="rl-target">Train until update</label>
+                <input
+                  id="rl-target"
+                  type="number"
+                  min={1}
+                  value={target}
+                  disabled={isRunning}
+                  onChange={(event) => setTarget(Number(event.target.value))}
+                />
+              </div>
+              <div>
+                <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <input
+                    type="checkbox"
+                    checked={autoCheck}
+                    disabled={isRunning}
+                    onChange={(event) => setAutoCheck(event.target.checked)}
+                    style={{ width: "auto" }}
+                  />
+                  Held-out check every (updates)
+                </label>
+                <input
+                  aria-label="Updates between automatic held-out checks"
+                  type="number"
+                  min={1}
+                  value={autoCheckEvery}
+                  disabled={isRunning || !autoCheck}
+                  onChange={(event) => setAutoCheckEvery(Number(event.target.value))}
+                />
+              </div>
+            </div>
+            <p style={{ color: "var(--ink-2)" }}>
+              With the automatic check on, training stops every {plural(autoCheckEvery, "update")} to score the
+              current model on the unseen problems, and the score appears as a line on the Progress chart. Each
+              check answers each problem {CHECK_SAMPLES} times, so it takes a few seconds.
+            </p>
             <div className="inline-row" style={{ marginBottom: 12 }}>
-              <button
-                className="secondary"
-                onClick={() => runRounds(false, 1)}
-                disabled={disabled}
-              >
+              <button className="secondary" onClick={sampleOnly} disabled={disabled}>
                 Sample only
               </button>
-              <button
-                className="primary"
-                onClick={() => runRounds(true, 1)}
-                disabled={disabled}
-              >
-                Train 1 update
-              </button>
-              <button
-                className="primary"
-                onClick={() => runRounds(true, nUpdates)}
-                disabled={disabled}
-              >
-                Train {nUpdates} updates
-              </button>
-              {busy && (
-                <button
-                  className="secondary"
-                  onClick={() => (stopRef.current = true)}
-                >
-                  Stop
-                </button>
-              )}
-              <button
-                className="secondary"
-                onClick={resetWeights}
-                disabled={disabled}
-              >
+              <button className="secondary" onClick={resetWeights} disabled={disabled}>
                 Reset weights
               </button>
-              <button
-                className="secondary"
-                onClick={saveCheckpoint}
-                disabled={disabled || history.length === 0}
-              >
+              <button className="secondary" onClick={saveCheckpoint} disabled={disabled || updatesApplied === 0}>
                 Save checkpoint
               </button>
             </div>
-            <RangeSlider
-              label="Updates per run"
-              value={nUpdates}
-              min={5}
-              max={200}
-              step={5}
-              onChange={setNUpdates}
-              valueLabel={String(nUpdates)}
-            />
             <div className="grid-2" style={{ marginTop: 12 }}>
               <div>
                 <label>Try one question (Sample only): a</label>
@@ -779,23 +899,6 @@ export default function RLPage() {
               fresh problems, because repeating one question teaches an answer,
               not a skill.
             </p>
-            {progress && (
-              <div style={{ marginTop: 12 }}>
-                <div className="flex-between" style={{ marginBottom: 6 }}>
-                  <span className="badge">{progress.label}</span>
-                  <span className="badge">
-                    {progress.done} / {progress.total}
-                  </span>
-                </div>
-                <div className="progress">
-                  <span
-                    style={{
-                      width: `${(progress.done / progress.total) * 100}%`,
-                    }}
-                  />
-                </div>
-              </div>
-            )}
             {savedPath && (
               <p style={noteStyle}>
                 Saved to {savedPath}. It now appears on the Inference tab.
@@ -812,7 +915,7 @@ export default function RLPage() {
           <div className="card">
             {!latest ? (
               <p style={{ margin: 0 }}>
-                Press Sample only or Train to see a round.
+                Press Sample only, Step or Start to see a round.
               </p>
             ) : (
               <>
@@ -923,12 +1026,7 @@ export default function RLPage() {
           </div>
           <div className="card">
             <div className="grid-3" style={{ marginBottom: 12 }}>
-              <StatCard
-                label="Updates applied"
-                value={
-                  history.length > 0 ? history[history.length - 1].step : 0
-                }
-              />
+              <StatCard label="Updates applied" value={updatesApplied} />
               <StatCard
                 label="Correct (last 10)"
                 value={
@@ -938,9 +1036,11 @@ export default function RLPage() {
                 }
               />
               <StatCard
-                label="Drift from start (KL)"
+                label={autoChecks.length ? "Unseen correct (last check)" : "Drift from start (KL)"}
                 value={
-                  history.length
+                  autoChecks.length
+                    ? pct(autoChecks[autoChecks.length - 1].correct_rate)
+                    : history.length
                     ? history[history.length - 1].kl.toFixed(4)
                     : "-"
                 }
@@ -967,6 +1067,9 @@ export default function RLPage() {
                   name: "Formatted (avg of 10)",
                   color: "#60a5fa",
                 },
+                ...(autoChecks.length
+                  ? [{ dataKey: "unseen", name: "Unseen problems correct (held-out check)", color: "#4ade80" }]
+                  : []),
               ]}
             />
             <LineChart
@@ -985,7 +1088,8 @@ export default function RLPage() {
               These are the problems the model is training on, so they are not a
               clean measure of learning. Every update draws new ones, and some
               are harder than others, so the faint line jumps around. Use the
-              held-out check below to see whether the model really improved.
+              held-out check below, or turn on the automatic one above, to see
+              whether the model really improved.
             </p>
           </div>
         </section>
@@ -999,55 +1103,81 @@ export default function RLPage() {
             <p style={{ marginTop: 0 }}>
               About one problem in ten is set aside by a fixed rule, and neither
               the arithmetic dataset nor RL training ever uses it. One press
-              scores 64 of those, and 64 problems from the training pool for
-              contrast, each answered 4 times. It scores both the starting
+              scores up to {session?.eval_set_size ?? 64} of those, and as many problems from the training pool for
+              contrast, each answered {CHECK_SAMPLES} times. It scores both the starting
               model, which is still in memory as the frozen copy the KL penalty
               compares against, and the model as it is now.
             </p>
             <button
               className="primary"
               onClick={runHeldOut}
-              disabled={disabled}
+              disabled={isDemo || !sessionId || checkRunning}
             >
-              Run held-out check
+              {checkRunning ? "Checking..." : "Run held-out check"}
             </button>
-            {evals.length > 0 && (
-              <table className="table" style={{ marginTop: 16 }}>
-                <thead>
-                  <tr>
-                    <th>Problems</th>
-                    <th>Starting model</th>
-                    <th>Current model</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {[true, false].map((heldOut) => {
-                    const ref = findEval("ref", heldOut);
-                    const cur = findEval("policy", heldOut);
-                    return (
-                      <tr key={String(heldOut)}>
-                        <td>
-                          {heldOut
-                            ? "Unseen (held out)"
-                            : "From the training pool"}
-                        </td>
-                        <td>
-                          {ref ? `${pct(ref.correct_rate)} correct` : "-"}
-                        </td>
-                        <td>
-                          {cur ? `${pct(cur.correct_rate)} correct` : "-"}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+            {checkProgress && (
+              <div style={{ marginTop: 12 }}>
+                <ProgressStatus status="running" done={checkProgress.done} total={checkProgress.total} />
+                <p style={{ color: "var(--ink-2)", margin: "6px 0 0" }}>
+                  {checkProgress.label === "automatic check" ? "Automatic check" : "Held-out check"}: answers scored
+                  {isRunning ? ". Training waits until it finishes." : "."}
+                </p>
+              </div>
+            )}
+            {check && (
+              <div
+                style={{ marginTop: 16, opacity: checkStale ? 0.55 : 1, transition: "opacity 0.2s" }}
+                aria-label={checkStale ? "Out-of-date held-out check" : "Held-out check"}
+              >
+                <p style={{ margin: "0 0 8px", color: "var(--ink-2)" }}>
+                  Measured at {check.settings.digits} digit{check.settings.digits === 1 ? "" : "s"} per number (every
+                  problem uses numbers of exactly that many digits), temperature{" "}
+                  {check.settings.temperature.toFixed(2)}, {check.settings.max_new_tokens} max new tokens,{" "}
+                  {check.settings.samples} answers per problem.
+                </p>
+                {checkStale && (
+                  <p className="run-note is-warning" style={{ marginTop: 0 }}>
+                    Out of date: {staleReason} · press to refresh
+                  </p>
+                )}
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Problems</th>
+                      <th>Starting model</th>
+                      <th>Current model · after {plural(check.step, "update")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[true, false].map((heldOut) => {
+                      const ref = findResult("ref", heldOut);
+                      const cur = findResult("policy", heldOut);
+                      const count = heldOut ? unseenCount : poolCount;
+                      return (
+                        <tr key={String(heldOut)}>
+                          <td>
+                            {heldOut ? "Unseen (held out)" : "From the training pool"}
+                            {count !== undefined && count < check.eval_set_size && (
+                              <div style={{ color: "var(--ink-2)", fontSize: "0.9rem" }}>
+                                only {count} distinct {heldOut ? "unseen" : "training-pool"} problems at this setting
+                              </div>
+                            )}
+                          </td>
+                          <td>{ref ? `${pct(ref.correct_rate)} correct` : "-"}</td>
+                          <td>{cur ? `${pct(cur.correct_rate)} correct` : "-"}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             )}
             <p style={{ marginBottom: 0 }}>
               Gains on unseen problems mean the model got better at adding.
               Gains only on training-pool problems could just be memorising.
-              Each number comes from 256 answers, so differences of a few
-              percentage points are noise.
+              {check && findResult("policy", true)
+                ? ` Each number comes from ${findResult("policy", true)!.n} answers, so differences of a few percentage points are noise.`
+                : " Each number comes from a few hundred answers, so differences of a few percentage points are noise."}
             </p>
           </div>
         </section>
