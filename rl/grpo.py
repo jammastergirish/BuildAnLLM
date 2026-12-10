@@ -28,7 +28,7 @@ import os
 import random
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import torch
 from rl.arithmetic import (
@@ -103,7 +103,6 @@ class GRPOTrainer:
 
     # ------------------------------------------------------------------ sampling
 
-    @torch.no_grad()
     def generate(
         self,
         model: torch.nn.Module,
@@ -112,60 +111,11 @@ class GRPOTrainer:
         max_new: int,
         temperature: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sample `group` completions of one prompt in a single batch.
-
-        Every row shares the prompt, so no padding is needed. Each row stops at
-        the end of its first `</answer>`; rows that finish early keep sampling
-        (the model has no end-of-sequence token) but those tokens are masked out.
-
-        Returns completions [group, T] and a mask [group, T] of 1s up to and
-        including each row's last real token.
-        """
-        max_new = max(1, min(max_new, self.n_ctx - len(prompt_ids)))
-        tokens = torch.tensor(
-            [prompt_ids] * group, dtype=torch.long, device=self.device
+        """Sample `group` completions of one prompt in a single batch."""
+        return generate_batch(
+            model, self.tokenizer, self.device, [prompt_ids] * group,
+            max_new, temperature, self.n_ctx,
         )
-        vocab = getattr(self.tokenizer, "vocab_size", None)
-
-        result = model(tokens, cache=None, start_pos=0)
-        logits, cache = _logits_of(result)[:, -1, :], _cache_of(result)
-        generated: list[torch.Tensor] = []
-        stop_at = [-1] * group  # index of each row's last real token
-        for t in range(max_new):
-            logits = logits.float()
-            if vocab is not None and logits.shape[-1] > vocab:
-                logits[:, vocab:] = float("-inf")  # ids the tokenizer cannot decode
-            if temperature <= 0:
-                nxt = logits.argmax(-1, keepdim=True)
-            else:
-                probs = torch.softmax(logits / temperature, dim=-1)
-                nxt = torch.multinomial(probs, 1)
-            generated.append(nxt)
-
-            done = True
-            seq = torch.cat(generated, 1).tolist()
-            for k in range(group):
-                if stop_at[k] < 0 and STOP_STRING in self.tokenizer.decode(seq[k]):
-                    stop_at[k] = t
-                done = done and stop_at[k] >= 0
-            if done or t == max_new - 1:
-                break
-
-            if cache is not None:
-                result = model(nxt, cache=cache, start_pos=len(prompt_ids) + t)
-                logits, cache = _logits_of(result)[:, -1, :], _cache_of(result)
-            else:
-                full = torch.cat([tokens] + generated, 1)
-                logits = _logits_of(model(full))[:, -1, :]
-
-        completions = torch.cat(generated, 1)
-        n = completions.shape[1]
-        ends = torch.tensor(
-            [s if s >= 0 else n - 1 for s in stop_at], device=self.device
-        )
-        pos = torch.arange(n, device=self.device).expand(group, n)
-        mask = (pos <= ends.unsqueeze(1)).float()
-        return completions, mask
 
     def seq_logprobs(
         self, model: torch.nn.Module, ids: torch.Tensor, n_completion: int
@@ -375,8 +325,13 @@ class GRPOTrainer:
         max_new: int,
         which: str = "policy",
         held_out: bool = True,
+        on_progress: Callable[[int], None] | None = None,
     ) -> dict:
-        """Score a fixed evaluation set: held-out problems, or training ones."""
+        """Score a fixed evaluation set: held-out problems, or training ones.
+
+        `on_progress` is called after each problem with the number of answers
+        just scored, so a page can show a bar that fills as the check runs.
+        """
         model = self.policy if which == "policy" else self.ref
         problems = eval_problems(digits, held_out)
         n_fmt = n_cor = n = 0
@@ -401,6 +356,8 @@ class GRPOTrainer:
                         "example": answers[0]["text"],
                     }
                 )
+                if on_progress is not None:
+                    on_progress(len(answers))
         return {
             "which": which,
             "digits": digits,
@@ -408,6 +365,9 @@ class GRPOTrainer:
             "format_rate": n_fmt / max(n, 1),
             "correct_rate": n_cor / max(n, 1),
             "n": n,
+            # Fewer than EVAL_SET_SIZE when there aren't that many distinct
+            # problems, e.g. 1-digit sums.
+            "n_problems": len(problems),
             "problems": rows,
         }
 
@@ -432,6 +392,112 @@ class GRPOTrainer:
                 data[key] = source_checkpoint[key]
         torch.save(data, path)
         return path
+
+
+@torch.no_grad()
+def generate_batch(
+    model: torch.nn.Module,
+    tokenizer,
+    device: torch.device,
+    prompts: list[list[int]],
+    max_new: int,
+    temperature: float,
+    n_ctx: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Complete several prompts of the same length in one batch.
+
+    Equal lengths mean no padding is needed. Each row stops at the end of its
+    first `</answer>`; rows that finish early keep sampling (the model has no
+    end-of-sequence token) but those tokens are masked out. A temperature of 0
+    takes the most likely token every time.
+
+    Returns completions [rows, T] and a mask [rows, T] of 1s up to and
+    including each row's last real token.
+    """
+    rows = len(prompts)
+    prompt_len = len(prompts[0])
+    max_new = max(1, min(max_new, n_ctx - prompt_len))
+    tokens = torch.tensor(prompts, dtype=torch.long, device=device)
+    vocab = getattr(tokenizer, "vocab_size", None)
+
+    result = model(tokens, cache=None, start_pos=0)
+    logits, cache = _logits_of(result)[:, -1, :], _cache_of(result)
+    generated: list[torch.Tensor] = []
+    stop_at = [-1] * rows  # index of each row's last real token
+    for t in range(max_new):
+        logits = logits.float()
+        if vocab is not None and logits.shape[-1] > vocab:
+            logits[:, vocab:] = float("-inf")  # ids the tokenizer cannot decode
+        if temperature <= 0:
+            nxt = logits.argmax(-1, keepdim=True)
+        else:
+            probs = torch.softmax(logits / temperature, dim=-1)
+            nxt = torch.multinomial(probs, 1)
+        generated.append(nxt)
+
+        done = True
+        seq = torch.cat(generated, 1).tolist()
+        for k in range(rows):
+            if stop_at[k] < 0 and STOP_STRING in tokenizer.decode(seq[k]):
+                stop_at[k] = t
+            done = done and stop_at[k] >= 0
+        if done or t == max_new - 1:
+            break
+
+        if cache is not None:
+            result = model(nxt, cache=cache, start_pos=prompt_len + t)
+            logits, cache = _logits_of(result)[:, -1, :], _cache_of(result)
+        else:
+            full = torch.cat([tokens] + generated, 1)
+            logits = _logits_of(model(full))[:, -1, :]
+
+    completions = torch.cat(generated, 1)
+    n = completions.shape[1]
+    ends = torch.tensor([s if s >= 0 else n - 1 for s in stop_at], device=device)
+    pos = torch.arange(n, device=device).expand(rows, n)
+    mask = (pos <= ends.unsqueeze(1)).float()
+    return completions, mask
+
+
+@torch.no_grad()
+def score_greedy(
+    model: torch.nn.Module,
+    tokenizer,
+    device: torch.device,
+    problems: list[tuple[int, int]],
+    max_new: int,
+) -> dict[str, int]:
+    """Answer each problem once, taking the likeliest token every time, and count.
+
+    Returns how many answers used the <answer> tags ("format") and how many
+    were right ("correct"), out of "total". Scored with the same reward
+    function RL uses. Problems whose prompts encode to the same length go in
+    one batch, so 32 problems take a handful of forward passes, not 32.
+    """
+    cfg = getattr(model, "cfg", None)
+    n_ctx = int(getattr(cfg, "n_ctx", 256))
+    by_length: dict[int, list[tuple[int, int, list[int]]]] = {}
+    for a, b in problems:
+        ids = tokenizer.encode(format_prompt(a, b))
+        by_length.setdefault(len(ids), []).append((a, b, ids))
+
+    was_training = model.training
+    model.eval()
+    n_fmt = n_cor = 0
+    try:
+        for batch in by_length.values():
+            completions, mask = generate_batch(
+                model, tokenizer, device, [ids for _, _, ids in batch], max_new, 0.0, n_ctx
+            )
+            lens = mask.sum(1).long().tolist()
+            for k, (a, b, _) in enumerate(batch):
+                text = tokenizer.decode(completions[k, : lens[k]].tolist())
+                _, fmt, cor = reward_fn(text, a + b)
+                n_fmt += int(fmt)
+                n_cor += int(cor)
+    finally:
+        model.train(was_training)
+    return {"format": n_fmt, "correct": n_cor, "total": len(problems)}
 
 
 def seed_everything(seed: int) -> None:

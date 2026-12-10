@@ -9,7 +9,8 @@ import MarkdownBlock from "../../components/MarkdownBlock";
 import LineChart from "../../components/LineChart";
 import Modal from "../../components/Modal";
 import RangeSlider from "../../components/RangeSlider";
-import SampleTimeline, { SamplePayload } from "../../components/SampleTimeline";
+import { SamplePayload } from "../../components/SampleTimeline";
+import SamplesPanel from "../../components/SamplesPanel";
 import SideNav from "../../components/SideNav";
 import StatCard from "../../components/StatCard";
 import TokenRainbow from "../../components/TokenRainbow";
@@ -122,7 +123,6 @@ export default function PretrainPage() {
   const [autoStart, setAutoStart] = useState(true);
   const [sampleSettings, setSampleSettings] = useState(defaultSampleSettings);
   const [samples, setSamples] = useState<SamplePayload[]>([]);
-  const [isSampling, setIsSampling] = useState(false);
   const [paramCount, setParamCount] = useState<ParamCount | null>(null);
   const [paramCountError, setParamCountError] = useState<string | null>(null);
   const [trainingParams, setTrainingParams] = useState({
@@ -601,20 +601,6 @@ export default function PretrainPage() {
   const resumeJob = async () => {
     if (!job) return;
     await fetchJson(`/api/pretrain/jobs/${job.job_id}/resume`, { method: "POST" });
-  };
-
-  const sampleNow = async () => {
-    if (!job) return;
-    setIsSampling(true);
-    setError(null);
-    try {
-      // The sample also arrives as an event, which adds it to the list.
-      await fetchJson(`/api/pretrain/jobs/${job.job_id}/sample`, { method: "POST" });
-    } catch (err) {
-      setError(readApiError(err));
-    } finally {
-      setIsSampling(false);
-    }
   };
 
   const handlePrimaryAction = async () => {
@@ -1751,78 +1737,15 @@ export default function PretrainPage() {
           <h2>Samples</h2>
           <p>What the model writes as it learns.</p>
         </div>
-        <div className="card">
-          <div className="grid-3">
-            <div style={{ gridColumn: "span 3" }}>
-              <label htmlFor="sample-prompt">Prompt</label>
-              <input
-                id="sample-prompt"
-                type="text"
-                value={sampleSettings.prompt}
-                disabled={Boolean(job)}
-                onChange={(event) =>
-                  setSampleSettings((prev) => ({ ...prev, prompt: event.target.value }))
-                }
-              />
-            </div>
-            <div>
-              <label htmlFor="sample-interval">Sample every (steps)</label>
-              <input
-                id="sample-interval"
-                type="number"
-                min={0}
-                value={sampleSettings.interval}
-                disabled={Boolean(job)}
-                onChange={(event) =>
-                  setSampleSettings((prev) => ({ ...prev, interval: Number(event.target.value) }))
-                }
-              />
-            </div>
-            <div>
-              <label htmlFor="sample-max-tokens">Max new tokens</label>
-              <input
-                id="sample-max-tokens"
-                type="number"
-                min={1}
-                max={500}
-                value={sampleSettings.max_new_tokens}
-                disabled={Boolean(job)}
-                onChange={(event) =>
-                  setSampleSettings((prev) => ({
-                    ...prev,
-                    max_new_tokens: Number(event.target.value),
-                  }))
-                }
-              />
-            </div>
-            <div style={{ display: "flex", alignItems: "flex-end" }}>
-              <button
-                type="button"
-                className="secondary"
-                onClick={sampleNow}
-                disabled={isDemo || !job || isInactive || isSampling || sampleSettings.interval <= 0}
-              >
-                {isSampling ? "Writing..." : "Sample now"}
-              </button>
-            </div>
-          </div>
-          <p style={{ color: "var(--ink-2)", marginBottom: 0 }}>
-            The model completes the prompt once before training starts, then every{" "}
-            {sampleSettings.interval.toLocaleString("en-US")} steps. Every sample uses the same
-            prompt, temperature and random seed, so any change between samples comes from training.
-            Set the interval to 0 to turn samples off. These settings are fixed once training starts.
-          </p>
-
-          <div style={{ marginTop: 20 }}>
-            {samples.length === 0 ? (
-              <p style={{ fontSize: "1.25rem", color: "var(--ink-2)", margin: 0 }}>
-                {job ? "Waiting for the first sample..." : "Start training to see the model write."}
-              </p>
-            ) : (
-              <SampleTimeline samples={samples} />
-            )}
-          </div>
-        </div>
+        <SamplesPanel
+          jobKind="pretrain"
+          job={job}
+          samples={samples}
+          settings={sampleSettings}
+          onSettingsChange={setSampleSettings}
+          disabled={isDemo}
+          onError={setError}
+        />
       </section>
 
       <section id="dynamics" className="section scroll-section">

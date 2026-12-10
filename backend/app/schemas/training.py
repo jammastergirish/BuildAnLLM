@@ -18,12 +18,17 @@ class PretrainTrainingParams(BaseModel):
     save_interval: int = 1000
 
 
-class PretrainSamplingParams(BaseModel):
+class SamplingParams(BaseModel):
     """Live samples written while the job runs, so people can watch the writing improve."""
 
-    prompt: str = Field(default="It was a cold morning in London and", min_length=1)
+    # Empty means the fine-tuning dataset's own fixed question.
+    prompt: str = ""
     interval: int = Field(default=250, ge=0)  # steps between samples; 0 turns them off
     max_new_tokens: int = Field(default=60, ge=1, le=500)
+
+
+class PretrainSamplingParams(SamplingParams):
+    prompt: str = Field(default="It was a cold morning in London and", min_length=1)
 
 
 class PretrainJobPayload(BaseModel):
@@ -62,6 +67,7 @@ class FinetuneJobPayload(BaseModel):
     mask_prompt: bool = True
     # Bundled dataset to use when no CSV is uploaded: "default" or "arithmetic"
     dataset: str = "default"
+    sampling: Optional[SamplingParams] = None
 
     model_config = ConfigDict(populate_by_name=True)
 

@@ -1,16 +1,27 @@
 """Generate a text sample from a model while it trains.
 
-The Pre-Training page shows these so people can watch the model's writing
-improve. Each sample uses the same prompt, temperature and seed, so the
-differences between two samples come from training, not from chance.
+The Pre-Training and Supervised Fine-Tuning pages show these so people can
+watch the model's writing improve. Each sample uses the same prompt,
+temperature and seed, so the differences between two samples come from
+training, not from chance.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 import torch
 from inference.sampler import TransformerSampler
+from rl.arithmetic import (
+    LENGTH_MARGIN,
+    SFT_MAX_DIGITS,
+    eval_problems,
+    format_prompt,
+    parse_prompt,
+    reward_fn,
+    token_lengths,
+)
+from rl.grpo import score_greedy
 
 SAMPLE_TEMPERATURE = 0.8
 SAMPLE_SEED = 1234
@@ -56,13 +67,15 @@ def generate_sample(
     max_new_tokens: int,
     temperature: float = SAMPLE_TEMPERATURE,
     seed: int = SAMPLE_SEED,
+    stop: str | None = None,
 ) -> dict[str, Any]:
     """Return the model's completion of `prompt`.
 
     Seeding with a fixed value would also reset the random numbers that
     training uses to pick batches, so this saves the random state first and
     restores it afterwards: training carries on exactly as if no sample had
-    been taken. The model is left in training mode.
+    been taken. The model is left in training mode. With `stop`, writing
+    ends once the completion contains it, and the completion ends with it.
     """
     clean_prompt, dropped = _encodable_prompt(tokenizer, prompt)
     if not clean_prompt:
@@ -79,7 +92,7 @@ def generate_sample(
         sampler = TransformerSampler(model, tokenizer, device)  # switches to eval mode
         with torch.no_grad():
             full_text = sampler.sample(
-                clean_prompt, max_new_tokens=max_new_tokens, temperature=temperature
+                clean_prompt, max_new_tokens=max_new_tokens, temperature=temperature, stop=stop
             )
     finally:
         model.train()
@@ -90,4 +103,47 @@ def generate_sample(
     # against the prompt as the tokenizer gives it back.
     prompt_as_decoded = tokenizer.decode(tokenizer.encode(clean_prompt))
     completion = full_text.removeprefix(prompt_as_decoded)
+    if stop is not None and stop in completion:
+        completion = completion[: completion.index(stop) + len(stop)]
     return {"prompt": clean_prompt, "text": completion, "dropped_characters": dropped}
+
+
+# ---------------------------------------------------------------- arithmetic
+
+# How many unseen problems the fine-tuning page scores at every sample.
+SCORE_PROBLEMS = 32
+
+SampleExtras = Callable[[torch.nn.Module, Any, torch.device, dict[str, Any]], dict[str, Any]]
+
+
+def arithmetic_sample_prompt() -> str:
+    """A fixed question that neither SFT nor RL ever trains on."""
+    a, b = eval_problems(SFT_MAX_DIGITS, held_out=True)[0]
+    return format_prompt(a, b)
+
+
+def arithmetic_sample_extras(tokenizer) -> SampleExtras:
+    """What the fine-tuning page shows beside each arithmetic sample.
+
+    - "answer": whether the sample itself used the tags and got the sum right,
+      if its prompt is an addition question.
+    - "score": how many of a fixed set of unseen problems the model answers in
+      the right format, and how many it gets right, taking the likeliest token
+      each time so the score doesn't wobble with chance.
+
+    Scored with RL's own reward function, so "correct" means the same here as
+    on the RL page.
+    """
+    problems = eval_problems(SFT_MAX_DIGITS, held_out=True, n=SCORE_PROBLEMS)
+    max_new = token_lengths(tokenizer, SFT_MAX_DIGITS)["answer"] + LENGTH_MARGIN
+
+    def extras(model, tokenizer, device, sample: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {"score": score_greedy(model, tokenizer, device, problems, max_new)}
+        numbers = parse_prompt(sample.get("prompt", ""))
+        if numbers is not None:
+            target = sum(numbers)
+            _, format_ok, correct = reward_fn(sample.get("text", ""), target)
+            out["answer"] = {"target": target, "format_ok": format_ok, "correct": correct}
+        return out
+
+    return extras

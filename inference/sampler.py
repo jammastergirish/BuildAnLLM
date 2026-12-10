@@ -15,7 +15,7 @@ Design Decision: KV Caching
 - Dramatically faster for long sequences (10-100x speedup)
 """
 
-from typing import Optional
+from typing import List, Optional
 import torch
 import torch.nn.functional as F
 
@@ -274,6 +274,7 @@ class TransformerSampler:
         temperature: float = 1.0,
         top_k: Optional[int] = None,
         top_p: Optional[float] = None,
+        stop: Optional[str] = None,
     ) -> str:
         """
         Generate text from a prompt.
@@ -284,6 +285,7 @@ class TransformerSampler:
             temperature: Sampling temperature (higher = more random)
             top_k: If set, only sample from top k most likely tokens
             top_p: If set, use nucleus sampling (top_p cumulative probability)
+            stop: If set, stop once the generated text contains this string
 
         Returns:
             Generated text (prompt + generated tokens)
@@ -307,6 +309,7 @@ class TransformerSampler:
             tokens_tensor)
 
         # Generate new tokens
+        new_tokens: List[int] = []
         for _ in range(max_new_tokens):
             # Apply temperature and sampling strategies to get next token
             next_token = self._generate_next_token(
@@ -315,6 +318,10 @@ class TransformerSampler:
             # Append to sequence
             tokens_tensor = torch.cat(
                 [tokens_tensor, next_token.unsqueeze(0)], dim=1)
+            if stop is not None:
+                new_tokens.append(int(next_token.item()))
+                if stop in self._decode_clamped(new_tokens):
+                    break
 
             # Check if we need to truncate (shouldn't happen often with cache)
             if tokens_tensor.shape[1] > n_ctx:
@@ -332,12 +339,14 @@ class TransformerSampler:
             start_pos += 1
 
         # Decode and return
-        generated_tokens = tokens_tensor[0].tolist()
+        return self._decode_clamped(tokens_tensor[0].tolist())
+
+    def _decode_clamped(self, tokens: List[int]) -> str:
         # Clamp tokens to tokenizer's vocabulary size to avoid KeyError
         if hasattr(self.tokenizer, 'vocab_size'):
             vocab_size = self.tokenizer.vocab_size
-            generated_tokens = [min(t, vocab_size - 1) for t in generated_tokens]
-        return self.tokenizer.decode(generated_tokens)
+            tokens = [min(t, vocab_size - 1) for t in tokens]
+        return self.tokenizer.decode(tokens)
 
     @torch.no_grad()
     def sample_stream(

@@ -1,165 +1,319 @@
 """Reinforcement learning (GRPO) endpoints.
 
-A session holds one model being trained, a frozen copy of where it started, and
-an optimiser. The page drives it one round at a time: each round samples a
-group of answers per problem, scores them, and (when training) applies one
-update. Nothing runs in the background, so the page can show every round.
+Loading a checkpoint creates an RL job: the model being trained, a frozen copy
+of where it started, and an optimiser. It runs like the pre-training and SFT
+jobs, on the same machinery (TrainingJob): Start trains round after round in a
+background thread until a target number of updates, Pause and Resume work
+mid-run, Step applies one update, and every update goes to the page as an
+event, so a reloaded page reattaches and rebuilds its charts.
 
-A loaded session counts as the active training job: it holds two copies of a
-model, so no other job may start until it is stopped. It keeps its history so
-a reloaded page can show every update so far.
+The job counts as the one active job from load until it is stopped, even when
+paused or at its target: it holds two copies of a model.
 """
 
 from __future__ import annotations
 
-import threading
+from collections.abc import Iterator
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from pretraining.model.model_loader import load_model_from_checkpoint
-from rl.arithmetic import format_answer, format_prompt
+from rl.arithmetic import EVAL_SET_SIZE, eval_problems, format_answer, format_prompt
 from rl.grpo import GRPOTrainer
 from utils import get_device
 
-from backend.app.core import state
-from backend.app.core.active import ActiveJobConflict
 from backend.app.core.demo import block_if_demo
-from backend.app.core.jobs import free_device_memory
+from backend.app.core.jobs import CurveHistory, TrainingJob
 from backend.app.core.state import rl_registry
-from backend.app.schemas.rl import RLEvalRequest, RLRoundRequest, RLSessionRequest
+from backend.app.core.streams import (
+    claim_or_409,
+    ensure_no_active_job,
+    job_event_stream,
+    stop_job,
+)
+from backend.app.schemas.rl import (
+    RLCheckRequest,
+    RLRoundRequest,
+    RLRunRequest,
+    RLSessionRequest,
+)
 from backend.app.services.checkpoints import resolve_checkpoint_path
-from backend.app.services.tokenizers import (  # noqa: F401 - tokenizer_problem is used by tests too
+from backend.app.services.tokenizers import (
     load_tokenizer_for_checkpoint,
     tokenizer_problem,
 )
 
 router = APIRouter(prefix="/api/rl", dependencies=[Depends(block_if_demo)])
 
+DEFAULT_TARGET = RLRunRequest.model_fields["target"].default
 
-class RLSession:
-    kind = "rl"
+# The held-out check: each model on unseen problems and on training-pool ones.
+CHECK_PARTS: list[tuple[str, bool]] = [
+    ("ref", True),
+    ("policy", True),
+    ("ref", False),
+    ("policy", False),
+]
+# The automatic check, every N updates: the current model on unseen problems.
+AUTO_CHECK_PARTS: list[tuple[str, bool]] = [("policy", True)]
+AUTO_CHECK_SAMPLES = 4
 
-    def __init__(
-        self,
-        session_id: str,
-        trainer: GRPOTrainer,
-        checkpoint_path: Path,
-        checkpoint: dict,
-    ):
-        self.session_id = session_id
-        self.trainer = trainer
-        self.checkpoint_path = checkpoint_path
-        self.checkpoint = checkpoint
-        self.created_at = time.time()
-        self.status = "paused"  # "running" while a round or check is in progress
-        # What the page needs to rebuild itself after a reload.
-        self.settings: Dict[str, Any] = {}
-        self.session_info: Dict[str, Any] = {}
-        self.updates: List[Dict[str, Any]] = []
-        self.latest_round: Optional[Dict[str, Any]] = None
-        self.evals: List[Dict[str, Any]] = []
-        self.saved_path: Optional[str] = None
-        self._busy = 0
-        self._busy_lock = threading.Lock()
+
+@dataclass
+class RLJob(TrainingJob):
+    checkpoint_path: Path | None = None
+    checkpoint: dict[str, Any] = field(default_factory=dict)
+    # Model details the page shows: tokenizer, parameter count, config.
+    session_info: dict[str, Any] = field(default_factory=dict)
+
+    # A round takes a second or more and every update is a point on the
+    # page's charts, so send each one.
+    PUBLISH_EVERY_STEP = True
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.max_iters = DEFAULT_TARGET
+        self.round_settings: dict[str, Any] = RLRoundRequest().model_dump()
+        self.latest_round: dict[str, Any] | None = None
+        self.saved_path: str | None = None
+        self.last_check: dict[str, Any] | None = None
+        self.check_progress: dict[str, Any] | None = None
+        # The frozen starting model never changes, so each setting of the
+        # check scores it only once.
+        self._ref_results: dict[tuple, dict[str, Any]] = {}
 
     @property
-    def job_id(self) -> str:
-        return self.session_id
+    def session_id(self) -> str:
+        """The registry and the page call the job's id a session id."""
+        return self.job_id
 
-    @property
-    def is_active(self) -> bool:
-        return self.trainer is not None
+    # --------------------------------------------------------------- settings
 
-    def busy(self):
-        """Mark the session as running for the length of a `with` block."""
-        session = self
+    def apply(self, request: RLRunRequest) -> None:
+        """Take the page's settings for the next rounds."""
+        self.round_settings = request.round.model_dump()
+        self.eval_interval = request.auto_check_every
+        self.max_iters = request.target
+        self.settings.update(
+            round=self.round_settings,
+            target=request.target,
+            auto_check_every=request.auto_check_every,
+        )
 
-        class _Busy:
-            def __enter__(self_inner):
-                with session._busy_lock:
-                    session._busy += 1
-                    session.status = "running"
-
-            def __exit__(self_inner, *exc):
-                with session._busy_lock:
-                    session._busy -= 1
-                    if session._busy == 0 and session.trainer is not None:
-                        session.status = "paused"
-
-        return _Busy()
-
-    def summary(self) -> Dict[str, Any]:
+    def _round_kwargs(self) -> dict[str, Any]:
+        r = self.round_settings
         return {
-            "job_id": self.session_id,
-            "kind": self.kind,
-            "status": self.status,
-            "iter": self.trainer.step if self.trainer is not None else len(self.updates),
-            "max_iters": None,
-            "created_at": self.created_at,
-            "elapsed_time": time.time() - self.created_at,
-            "error": None,
-            "output_dir": None,
-            "final_checkpoint": self.saved_path,
+            "digits": r["digits"],
+            "group": r["group"],
+            "problems": r["problems"],
+            "max_new": r["max_new_tokens"],
+            "temperature": r["temperature"],
+            "beta": r["beta"],
         }
 
-    def snapshot(self) -> Dict[str, Any]:
+    # ------------------------------------------------- one update, as a step
+
+    def _train_step(self) -> dict[str, Any]:
+        result = self.trainer.run_round(train=True, **self._round_kwargs())
+        self.latest_round = result
+        return {**result["update"], "round": result}
+
+    def _metrics_payload(
+        self, metrics: dict[str, Any], include_batch: bool
+    ) -> dict[str, Any]:
+        r = metrics["round"]
         return {
-            "job": self.summary(),
-            "settings": self.settings,
+            "loss": metrics["loss"],
+            "grad_norm": metrics["grad_norm"],
+            "kl": metrics["kl"],
+            "mean_reward": r["mean_reward"],
+            "format_rate": r["format_rate"],
+            "correct_rate": r["correct_rate"],
+            # Every answer of the round, for the Latest Round panel.
+            "round": r,
+        }
+
+    def _history_point(self, payload: dict[str, Any]) -> dict[str, Any]:
+        keys = ("iter", "mean_reward", "format_rate", "correct_rate", "kl")
+        return {k: payload.get(k) for k in keys}
+
+    def _run_eval(self) -> None:
+        """The automatic held-out check, every `auto_check_every` updates."""
+        r = self.round_settings
+        settings = {
+            "digits": r["digits"],
+            "samples": AUTO_CHECK_SAMPLES,
+            "temperature": r["temperature"],
+            "max_new_tokens": r["max_new_tokens"],
+        }
+        with self.lock:
+            if self.trainer is None:
+                return
+            (result,) = self.check(AUTO_CHECK_PARTS, settings, "automatic check")
+        self._emit(
+            "eval",
+            {
+                "iter": self.step,
+                "correct_rate": result["correct_rate"],
+                "format_rate": result["format_rate"],
+                "digits": settings["digits"],
+                "n_problems": result["n_problems"],
+            },
+        )
+
+    def _finish(self) -> None:
+        """At the target, pause rather than finish: the model stays loaded for
+        more training, a check, or a save."""
+        self._run_event.clear()
+        if self.status == "running":
+            self.status = "paused"
+        self._freeze_time()
+        self._flush_progress()
+        self._emit("status", self._status_payload())
+
+    # ---------------------------------------------------------------- running
+
+    def run_to(self, target: int) -> None:
+        """Train until `target` updates have been applied."""
+        if self.step >= target:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{self.step} updates are already applied. Set a higher target to train further.",
+            )
+        if self.thread_alive:
+            self.resume()
+        else:
+            self.start()
+
+    @contextmanager
+    def exclusive(self) -> Iterator[GRPOTrainer]:
+        """Hold the model for a request: a check, a sample, a reset or a save.
+
+        If training is running, it waits for the current round to finish,
+        then carries on afterwards.
+        """
+        carry_on = self._run_event.is_set() and self.status == "running"
+        self._run_event.clear()
+        try:
+            with self.lock:
+                if self.trainer is None:
+                    raise HTTPException(status_code=404, detail="Session was stopped")
+                yield self.trainer
+        finally:
+            if carry_on and self.status == "running":
+                self._run_event.set()
+
+    # ------------------------------------------------------- held-out check
+
+    def check(
+        self, parts: list[tuple[str, bool]], settings: dict[str, Any], label: str
+    ) -> list[dict[str, Any]]:
+        """Score each (model, held_out) part. The caller holds self.lock.
+
+        Sends "check_progress" events as answers are scored, the way training
+        sends its steps, so the page's bar is real.
+        """
+        key = (
+            settings["digits"],
+            settings["samples"],
+            settings["temperature"],
+            settings["max_new_tokens"],
+        )
+        todo = [
+            p
+            for p in parts
+            if not (p[0] == "ref" and key + (p[1],) in self._ref_results)
+        ]
+        total = sum(
+            len(eval_problems(settings["digits"], held_out)) for _, held_out in todo
+        )
+        total *= settings["samples"]
+        done = 0
+        self._report_check(done, total, label)
+
+        def tick(n: int) -> None:
+            nonlocal done
+            done += n
+            self._report_check(done, total, label)
+
+        results = []
+        try:
+            for which, held_out in parts:
+                cached = (
+                    self._ref_results.get(key + (held_out,)) if which == "ref" else None
+                )
+                if cached is not None:
+                    results.append(cached)
+                    continue
+                result = self.trainer.evaluate(
+                    digits=settings["digits"],
+                    samples=settings["samples"],
+                    temperature=settings["temperature"],
+                    max_new=settings["max_new_tokens"],
+                    which=which,
+                    held_out=held_out,
+                    on_progress=tick,
+                )
+                result.pop(
+                    "problems", None
+                )  # every problem's answers: too much to send
+                if which == "ref":
+                    self._ref_results[key + (held_out,)] = result
+                results.append(result)
+        finally:
+            self.check_progress = None
+            self._emit(
+                "check_progress",
+                {"done": done, "total": total, "label": label, "finished": True},
+            )
+        return results
+
+    def _report_check(self, done: int, total: int, label: str) -> None:
+        self.check_progress = {"done": done, "total": total, "label": label}
+        self._emit("check_progress", {**self.check_progress, "finished": False})
+
+    # ---------------------------------------------------------------- status
+
+    def summary(self) -> dict[str, Any]:
+        payload = super().summary()
+        payload["final_checkpoint"] = self.saved_path
+        return payload
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        return {
+            **super()._snapshot_locked(),
             "session": self.session_info,
-            "updates": list(self.updates),
             "latest_round": self.latest_round,
-            "evals": list(self.evals),
+            "check": self.last_check,
+            "check_progress": self.check_progress,
             "saved_path": self.saved_path,
         }
 
-    def record_round(self, request: RLRoundRequest, result: Dict[str, Any]) -> None:
-        self.settings["round"] = request.model_dump()
-        self.latest_round = result
-        if result.get("trained") and result.get("update"):
-            self.updates.append({
-                "step": result["step"],
-                "mean_reward": result["mean_reward"],
-                "format_rate": result["format_rate"],
-                "correct_rate": result["correct_rate"],
-                "kl": result["update"]["kl"],
-            })
-
-    def shutdown(self) -> None:
-        """Drop the model, its frozen copy and the optimiser, and free their memory."""
-        trainer = self.trainer
-        if trainer is None:
-            return
-        with trainer.lock:  # let a round in progress finish
-            self.trainer = None
-            self.status = "canceled"
-        rl_registry.remove(self.session_id)
-        del trainer
-        free_device_memory()
+    def clear_history(self) -> None:
+        """After a reset: the charts start again from update 0."""
+        with self._history_lock:
+            self._curve = CurveHistory()
+            self._last_metrics_payload = None
+            self._evals = []
+        self.step = 0
+        self.latest_round = None
+        self.last_check = None
+        self.accumulated_time = 0.0
+        if self.started_at is not None:
+            self.started_at = time.time()
 
 
-def _get(session_id: str) -> RLSession:
-    session = rl_registry.get(session_id)
-    if not session:
+def _get(session_id: str) -> RLJob:
+    job = rl_registry.get(session_id)
+    if not job:
         raise HTTPException(status_code=404, detail="Session not found")
-    return session
-
-
-def _trainer(session: RLSession) -> GRPOTrainer:
-    trainer = session.trainer
-    if trainer is None:
-        raise HTTPException(status_code=404, detail="Session was stopped")
-    return trainer
-
-
-def _ensure_free() -> None:
-    try:
-        state.active_jobs.ensure_free()
-    except ActiveJobConflict as exc:
-        raise HTTPException(status_code=409, detail=exc.detail()) from exc
+    return job
 
 
 @router.post("/sessions")
@@ -168,7 +322,7 @@ def create_session(request: RLSessionRequest) -> dict:
         checkpoint_path = resolve_checkpoint_path(request.checkpoint_id)
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    _ensure_free()
+    ensure_no_active_job()
     device = get_device()
     model, cfg, checkpoint = load_model_from_checkpoint(str(checkpoint_path), device)
 
@@ -192,32 +346,36 @@ def create_session(request: RLSessionRequest) -> dict:
         beta=request.beta,
     )
     session_id = uuid4().hex
-    session = RLSession(session_id, trainer, checkpoint_path, checkpoint)
-    session.settings = {"load": request.model_dump()}
-    session.session_info = {
-        "session_id": session_id,
-        "tokenizer_type": tokenizer_type,
-        "param_count_m": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
-        "cfg": cfg.to_dict(),
-        "is_finetuned": bool(checkpoint.get("is_finetuned", False)),
-        "example_prompt": format_prompt(42, 35),
-        "example_answer": format_answer(77),
-    }
-    try:
-        state.active_jobs.claim(session)
-    except ActiveJobConflict as exc:
-        del session, trainer, model
-        free_device_memory()
-        raise HTTPException(status_code=409, detail=exc.detail()) from exc
-    rl_registry.add(session)
-    return session.session_info
+    job = RLJob(
+        job_id=session_id,
+        kind="rl",
+        trainer=trainer,
+        eval_interval=0,
+        save_interval=0,
+        checkpoint_path=checkpoint_path,
+        checkpoint=checkpoint,
+        session_info={
+            "session_id": session_id,
+            "tokenizer_type": tokenizer_type,
+            "param_count_m": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
+            "cfg": cfg.to_dict(),
+            "is_finetuned": bool(checkpoint.get("is_finetuned", False)),
+            "example_prompt": format_prompt(42, 35),
+            "example_answer": format_answer(77),
+            "eval_set_size": EVAL_SET_SIZE,
+        },
+    )
+    job.settings = {"load": request.model_dump()}
+    job.on_shutdown.append(lambda: rl_registry.remove(session_id))
+    del model, trainer
+    claim_or_409(job)  # paused, with no thread yet, until Start or Step
+    rl_registry.add(job)
+    return job.session_info
 
 
 @router.delete("/sessions/{session_id}")
 def delete_session(session_id: str) -> dict:
-    session = _get(session_id)
-    if state.active_jobs.stop(session_id) is None:
-        session.shutdown()
+    stop_job(_get(session_id))
     return {"status": "deleted"}
 
 
@@ -226,70 +384,112 @@ def snapshot(session_id: str) -> dict:
     return _get(session_id).snapshot()
 
 
-@router.post("/sessions/{session_id}/round")
-def run_round(session_id: str, request: RLRoundRequest) -> dict:
-    session = _get(session_id)
-    problem = None
-    if request.a is not None and request.b is not None:
-        problem = (request.a, request.b)
+@router.get("/sessions/{session_id}/events")
+def stream_events(session_id: str) -> StreamingResponse:
+    return StreamingResponse(
+        job_event_stream(_get(session_id)), media_type="text/event-stream"
+    )
+
+
+@router.post("/sessions/{session_id}/run")
+def run(session_id: str, request: RLRunRequest) -> dict:
+    """Start or resume: train until `target` updates have been applied."""
+    job = _get(session_id)
+    if job.trainer is None:
+        raise HTTPException(status_code=404, detail="Session was stopped")
+    job.apply(request)
+    job.run_to(request.target)
+    return job.summary()
+
+
+@router.post("/sessions/{session_id}/pause")
+def pause(session_id: str) -> dict:
+    job = _get(session_id)
+    job.pause()
+    return job.summary()
+
+
+@router.post("/sessions/{session_id}/step")
+def step(session_id: str, request: RLRunRequest) -> dict:
+    """Apply exactly one update."""
+    job = _get(session_id)
+    if job.trainer is None:
+        raise HTTPException(status_code=404, detail="Session was stopped")
+    if job.status == "running":
+        raise HTTPException(
+            status_code=409, detail="Training is running. Pause it before stepping."
+        )
+    job.apply(request)
     try:
-        with session.busy():
-            result = _trainer(session).run_round(
-                train=request.train,
-                digits=request.digits,
-                group=request.group,
-                max_new=request.max_new_tokens,
-                temperature=request.temperature,
-                problems=request.problems,
-                beta=request.beta,
-                problem=problem,
-            )
+        return {"metrics": job.step_once()}
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    session.record_round(request, result)
-    return result
 
 
-@router.post("/sessions/{session_id}/evaluate")
-def evaluate(session_id: str, request: RLEvalRequest) -> dict:
-    session = _get(session_id)
-    with session.busy():
-        result = _trainer(session).evaluate(
+@router.post("/sessions/{session_id}/sample")
+def sample(session_id: str, request: RLRoundRequest) -> dict:
+    """Ask and score one round without changing the weights."""
+    job = _get(session_id)
+    problem = (
+        (request.a, request.b)
+        if request.a is not None and request.b is not None
+        else None
+    )
+    with job.exclusive() as trainer:
+        result = trainer.run_round(
+            train=False,
             digits=request.digits,
-            samples=request.samples,
-            temperature=request.temperature,
+            group=request.group,
             max_new=request.max_new_tokens,
-            which=request.which,
-            held_out=request.held_out,
+            temperature=request.temperature,
+            problems=request.problems,
+            beta=request.beta,
+            problem=problem,
         )
-    # Keep the settings it was measured under: a reloaded page only shows
-    # results that match its current settings.
-    session.evals.append({**result, "settings": request.model_dump()})
+        job.latest_round = result
     return result
+
+
+@router.post("/sessions/{session_id}/check")
+def held_out_check(session_id: str, request: RLCheckRequest) -> dict:
+    """Score both models on unseen and training-pool problems.
+
+    Progress goes out on the job's event stream as answers are scored.
+    """
+    job = _get(session_id)
+    settings = request.model_dump()
+    with job.exclusive():
+        results = job.check(CHECK_PARTS, settings, "held-out check")
+        job.last_check = {
+            # How many updates the current model had when it was measured.
+            "step": job.step,
+            "settings": settings,
+            "eval_set_size": EVAL_SET_SIZE,
+            "results": results,
+        }
+    return job.last_check
 
 
 @router.post("/sessions/{session_id}/reset")
 def reset(session_id: str) -> dict:
-    session = _get(session_id)
-    trainer = _trainer(session)
-    with trainer.lock:
+    """Throw away every update: copy the starting weights back."""
+    job = _get(session_id)
+    with job.exclusive() as trainer:
         trainer.reset()
-    session.updates = []
-    session.latest_round = None
-    session.evals = [e for e in session.evals if e.get("which") == "ref"]
-    return {"step": trainer.step}
+        job.clear_history()
+    job._emit("status", job._status_payload())
+    return {"step": job.step}
 
 
 @router.post("/sessions/{session_id}/save")
 def save(session_id: str) -> dict:
-    session = _get(session_id)
-    run_dir = session.checkpoint_path.parent
+    job = _get(session_id)
+    run_dir = job.checkpoint_path.parent
     if run_dir.name in {"sft", "rl"}:
         run_dir = run_dir.parent
-    trainer = _trainer(session)
-    with trainer.lock:
-        path = trainer.save_checkpoint(str(run_dir / "rl"), session.checkpoint)
-    session.saved_path = path
-    return {"path": path, "step": trainer.step}
+    with job.exclusive() as trainer:
+        path = trainer.save_checkpoint(str(run_dir / "rl"), job.checkpoint)
+        job.saved_path = path
+    return {"path": path, "step": job.step}

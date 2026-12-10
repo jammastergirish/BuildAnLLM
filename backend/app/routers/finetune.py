@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import tempfile
 from pathlib import Path
 from typing import Optional
@@ -11,11 +12,12 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 
 from backend.app.core.demo import block_if_demo
-from backend.app.core.jobs import TrainingJob
+from backend.app.core.jobs import SampleSettings, TrainingJob
 from backend.app.core.state import job_registry
-from backend.app.core.streams import claim_or_409, ensure_no_active_job, job_event_stream, stop_job
+from backend.app.core.streams import claim_or_409, ensure_no_active_job, job_event_stream, sample_now, stop_job
 from backend.app.schemas.training import AttentionRequest, FinetuneJobPayload, InspectRequest, JobStatusResponse, JobStepRequest
 from backend.app.services.checkpoints import resolve_checkpoint_path
+from backend.app.services.samples import arithmetic_sample_extras, arithmetic_sample_prompt
 from backend.app.services.tokenizers import load_tokenizer_for_checkpoint, tokenizer_problem
 from backend.app.services.training_inspect import build_attention_map, build_sft_inspect
 from config import PositionalEncoding
@@ -24,6 +26,7 @@ from finetuning.training.finetuning_args import FinetuningArgs
 from finetuning.training.sft_trainer import SFTTrainer
 from pretraining.model.model_loader import load_model_from_checkpoint
 from pretraining.model.utils import extend_positional_embeddings
+from rl.arithmetic import STOP_STRING
 from utils import get_device
 
 router = APIRouter(prefix="/api/finetune", dependencies=[Depends(block_if_demo)])
@@ -59,6 +62,34 @@ def _prepare_csv(upload: Optional[UploadFile], dataset: str = "default") -> Path
     if not path.exists():
         raise HTTPException(status_code=400, detail=f"Dataset CSV not found: {path}")
     return path
+
+
+def _first_prompt(csv_path: Path) -> str:
+    """The first question in a prompt/response CSV."""
+    with csv_path.open(newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            if row.get("prompt"):
+                return row["prompt"]
+    raise HTTPException(status_code=400, detail="The CSV has no prompts to sample from")
+
+
+def _default_sample_prompt(dataset: str, csv_path: Path | None = None) -> str:
+    """The fixed question samples complete unless the page gives another.
+
+    For arithmetic, a problem that training never sees, so the samples show
+    whether the model can add rather than whether it remembers.
+    """
+    if dataset == "arithmetic" and csv_path is None:
+        return arithmetic_sample_prompt()
+    return _first_prompt(csv_path or BUNDLED_DATASETS[dataset])
+
+
+@router.get("/sample-prompt")
+def sample_prompt(dataset: str = "default") -> dict:
+    """The question a bundled dataset's samples complete by default."""
+    if dataset not in BUNDLED_DATASETS:
+        raise HTTPException(status_code=400, detail=f"Unknown dataset: {dataset}")
+    return {"prompt": _default_sample_prompt(dataset)}
 
 
 @router.post("/jobs", response_model=JobStatusResponse)
@@ -174,6 +205,20 @@ async def create_job(
         eval_interval=parsed.training.eval_interval,
         save_interval=parsed.training.save_interval,
     )
+    sampling = parsed.sampling
+    if sampling is not None and sampling.interval > 0:
+        arithmetic = data_file is None and parsed.dataset == "arithmetic"
+        # Record the question actually used, so a reloaded page shows it.
+        sampling.prompt = sampling.prompt or _default_sample_prompt(
+            parsed.dataset, None if data_file is None else csv_path
+        )
+        job.sample_settings = SampleSettings(
+            prompt=sampling.prompt,
+            interval=sampling.interval,
+            max_new_tokens=sampling.max_new_tokens,
+            stop=STOP_STRING if arithmetic else None,
+            extras=arithmetic_sample_extras(tokenizer) if arithmetic else None,
+        )
     # What a reloaded page shows as the run's settings.
     job.settings = {
         **parsed.model_dump(by_alias=True),
@@ -186,6 +231,15 @@ async def create_job(
     job.start(paused=not parsed.auto_start)
 
     return JobStatusResponse(**job._status_payload())
+
+
+@router.post("/jobs/{job_id}/sample")
+def sample_job(job_id: str) -> dict:
+    """Write a sample from the model now. Waits for the current step to finish."""
+    job = job_registry.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return sample_now(job)
 
 
 @router.get("/jobs/{job_id}", response_model=JobStatusResponse)
