@@ -338,6 +338,13 @@ PRETRAINING_DATA_SOURCES = {
         "language": "Spanish",
         "script": "Latin",
     },
+    # English prose by Tagore, public domain in the US, from Project Gutenberg;
+    # see the README for the works included.
+    "Rabindranath Tagore Collection": {
+        "filename": "input_data/pretraining/tagore.txt",
+        "language": "English",
+        "script": "Latin",
+    },
     # One line of digits and the symbols the arithmetic task writes. The books
     # have no '+', '<', '>' or '=', so without this a character tokenizer can't
     # write the arithmetic prompt and the model can't go on to arithmetic SFT

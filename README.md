@@ -56,6 +56,23 @@ The app will open in your browser with the following pages:
 4. Trains for specified epochs with real-time loss visualization
 5. Saves checkpoints to `checkpoints/YYYYMMDDHHMMSS/` (timestamped folders)
 
+#### Bundled texts
+
+The Pre-Training page lists the texts in `input_data/pretraining/`, and you can tick any mix of them.
+
+**Rabindranath Tagore Collection** (`tagore.txt`) is English prose by Tagore, from Project Gutenberg, and is in the public domain in the US. It contains Tagore's own text only. Project Gutenberg's header and licence, contents pages, publishers' lists, translators' and publishers' prefaces, and footnotes are removed. The works:
+
+- *Nationalism* (1917), without its closing poem
+- *Sadhana: The Realisation of Life* (1913)
+- *Creative Unity* (1922)
+- *The Home and the World* (1919), translated by Surendranath Tagore
+- *The Hungry Stones and Other Stories* (1916)
+- *Mashi and Other Stories* (1918)
+- *My Reminiscences* (1917), translated by Surendranath Tagore
+- *Glimpses of Bengal* (1921)
+
+Tagore's verse collections, such as *Gitanjali* and *The Gardener*, are left out: their "thee/thou" style would dominate what a small model writes. Accents from transliterated Bengali and Sanskrit words are made plain (for example *sári* becomes *sari*), so the file adds no characters to a character tokenizer trained on Orwell.
+
 #### How To
 
 1. Upload training data or use the default pretraining text (`input_data/pretraining/orwell.txt`)
