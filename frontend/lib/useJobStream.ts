@@ -14,7 +14,6 @@ const EVENT_TYPES = [
   "log",
   "sample",
   "check_progress",
-  "marker",
   "done",
   "error",
 ] as const;

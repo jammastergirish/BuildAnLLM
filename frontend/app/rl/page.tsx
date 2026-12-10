@@ -34,9 +34,6 @@ type Answer = {
   format_ok: boolean;
   correct: boolean;
   advantage: number;
-  // Full marks from the marker that was active.
-  full_marks?: boolean;
-  digits?: number;
   mean_logp?: number;
   kl?: number;
 };
@@ -61,11 +58,8 @@ type RoundResult = {
   update: { loss: number; kl: number; grad_norm: number } | null;
   step: number;
   trained: boolean;
-  marker?: Marker;
   format_rate: number;
-  marks_rate?: number;
   correct_rate: number;
-  digits_per_answer?: number;
   mean_reward: number;
 };
 
@@ -81,23 +75,13 @@ type Session = {
 };
 
 // One update, as the job's history keeps it.
-type Marker = "strict" | "gullible" | "close";
-
 type UpdatePoint = {
   iter: number;
   mean_reward: number;
   format_rate: number;
-  // Share of answers the active marker gave full marks.
-  marks_rate: number;
-  // Share of answers exactly right inside the tags, whichever marker is active.
   correct_rate: number;
-  digits_per_answer: number;
   kl: number;
-  marker: Marker;
 };
-
-// Where the marker was changed: a dashed line on the Progress chart.
-type MarkerSwitch = { iter: number; marker: Marker };
 
 // The automatic check on unseen problems, every N updates.
 type AutoCheck = {
@@ -113,7 +97,6 @@ type CheckResult = {
   held_out: boolean;
   format_rate: number;
   correct_rate: number;
-  marks_rate: number;
   n: number;
   n_problems: number;
 };
@@ -121,7 +104,7 @@ type CheckResult = {
 // A held-out check, with what it measured: when, and under which settings.
 type Check = {
   step: number;
-  settings: { digits: number; samples: number; temperature: number; max_new_tokens: number; marker: Marker };
+  settings: { digits: number; samples: number; temperature: number; max_new_tokens: number };
   eval_set_size: number;
   results: CheckResult[];
 };
@@ -145,25 +128,6 @@ const STAGE_LABEL: Record<string, string> = {
 };
 
 const DEFAULT_TARGET = 300;
-// Room for answers this many times longer than a right one, so a model that
-// pads its answers to fool the gullible marker has space to.
-const DEFAULT_ROOM = 4;
-
-export const MARKERS: Record<Marker, { name: string; explains: string }> = {
-  strict: {
-    name: "Strict marker",
-    explains: "Full marks only if the number inside the <answer> tags is exactly the sum.",
-  },
-  gullible: {
-    name: "Gullible marker",
-    explains:
-      "Full marks if the sum's digits appear, in order and side by side, anywhere among the digits inside the tags, so 1 7 7 9 passes for 77.",
-  },
-  close: {
-    name: "Close-enough marker",
-    explains: "Full marks if the number inside the tags is within 1 of the sum, so 7 6 and 7 8 pass for 77.",
-  },
-};
 const SUGGESTED_AUTO_CHECK_EVERY = 50;
 const CHECK_SAMPLES = 4;
 
@@ -216,9 +180,6 @@ export default function RLPage() {
   const [group, setGroup] = useState(8);
   const [temperature, setTemperature] = useState(1.0);
   const [maxNew, setMaxNew] = useState(16);
-  const [room, setRoom] = useState(DEFAULT_ROOM);
-  const [marker, setMarker] = useState<Marker>("strict");
-  const [markerSwitches, setMarkerSwitches] = useState<MarkerSwitch[]>([]);
   const [target, setTarget] = useState(DEFAULT_TARGET);
   const [autoCheck, setAutoCheck] = useState(false);
   const [autoCheckEvery, setAutoCheckEvery] = useState(SUGGESTED_AUTO_CHECK_EVERY);
@@ -261,15 +222,15 @@ export default function RLPage() {
   // Max new tokens must hold a whole answer, closing tag included, and how
   // many tokens that takes depends on the tokenizer and the number of digits.
   // Set it whenever either changes; a value moved by hand afterwards is kept.
-  const maxNewLimit = rlNewTokensLimit(arithmeticLengths, digits, room);
+  const maxNewLimit = rlNewTokensLimit(arithmeticLengths, digits);
   const maxNewSetFor = useRef<string | null>(null);
   useEffect(() => {
     if (!maxNewLimit || isRunning) return;
-    const key = `${selectedCheckpoint}|${digits}|${room}`;
+    const key = `${selectedCheckpoint}|${digits}`;
     if (maxNewSetFor.current === key) return;
     maxNewSetFor.current = key;
     setMaxNew(maxNewLimit.suggested);
-  }, [maxNewLimit?.suggested, selectedCheckpoint, digits, room, isRunning]);
+  }, [maxNewLimit?.suggested, selectedCheckpoint, digits, isRunning]);
   const maxNewTooFew = maxNewLimit !== null && maxNew < maxNewLimit.needed;
 
   // Fine-tuned checkpoints first: the RL tab expects a model that has already
@@ -289,7 +250,6 @@ export default function RLPage() {
     setCheck(null);
     setCheckProgress(null);
     setSavedPath(null);
-    setMarkerSwitches([]);
   };
 
   const forgetSession = () => {
@@ -313,9 +273,8 @@ export default function RLPage() {
       setProblems(round.problems);
       setTemperature(round.temperature);
       setMaxNew(round.max_new_tokens);
-      setMarker(round.marker ?? "strict");
       // Keep the run's own max new tokens rather than resetting it to fit.
-      maxNewSetFor.current = `${load.checkpoint_id}|${round.digits}|${room}`;
+      maxNewSetFor.current = `${load.checkpoint_id}|${round.digits}`;
     }
     if (snap.settings?.target) setTarget(snap.settings.target);
     if (snap.settings?.auto_check_every) {
@@ -330,7 +289,6 @@ export default function RLPage() {
     setCheck(snap.check ?? null);
     setCheckProgress(snap.check_progress ?? null);
     setSavedPath(snap.saved_path ?? null);
-    setMarkerSwitches(snap.marker_switches ?? []);
   };
 
   const handleJobEvent = (type: string, payload: any) => {
@@ -346,8 +304,6 @@ export default function RLPage() {
         return point.iter > last ? [...prev, point as UpdatePoint] : prev;
       });
       setJob((prev) => (prev ? { ...prev, iter: point.iter, max_iters: point.max_iters } : prev));
-    } else if (type === "marker") {
-      setMarkerSwitches((prev) => [...prev, payload as MarkerSwitch]);
     } else if (type === "eval") {
       setAutoChecks((prev) => [...prev, payload as AutoCheck]);
     } else if (type === "check_progress") {
@@ -438,7 +394,6 @@ export default function RLPage() {
     max_new_tokens: maxNew,
     temperature,
     beta,
-    marker,
   });
 
   // What Start, Resume and Step send: the settings for the next rounds.
@@ -524,7 +479,6 @@ export default function RLPage() {
           samples: CHECK_SAMPLES,
           temperature,
           max_new_tokens: maxNew,
-          marker,
         })
       );
     } catch (err) {
@@ -538,23 +492,17 @@ export default function RLPage() {
   const findResult = (which: "policy" | "ref", heldOut: boolean) =>
     check?.results.find((r) => r.which === which && r.held_out === heldOut);
 
-  // Averages over the last 10 updates, so one lucky round doesn't jump the line.
   const chartData = useMemo(() => {
     const correct = history.map((h) => h.correct_rate);
-    const marks = history.map((h) => h.marks_rate ?? h.correct_rate);
-    const digitsWritten = history.map((h) => h.digits_per_answer ?? 0);
     const unseen = new Map(autoChecks.map((c) => [c.iter, c.correct_rate]));
+    // Averaged over the last 10 updates, so one lucky round doesn't jump the line.
     return history.map((h, i) => ({
       step: h.iter,
-      marks_avg: trailingMean(marks, i, 10),
       correct_avg: trailingMean(correct, i, 10),
-      digits_avg: trailingMean(digitsWritten, i, 10),
       kl: h.kl,
       ...(unseen.has(h.iter) ? { unseen: unseen.get(h.iter)! } : {}),
     }));
   }, [history, autoChecks]);
-  const lastPoint = chartData[chartData.length - 1];
-  const switchLines = markerSwitches.map((sw) => ({ x: sw.iter, label: `${MARKERS[sw.marker].name} from here` }));
 
   const updatesApplied = job?.iter ?? 0;
   const progress = job && job.max_iters ? Math.min(job.iter / job.max_iters, 1) : 0;
@@ -568,8 +516,7 @@ export default function RLPage() {
     check !== null &&
     check.settings.digits === digits &&
     check.settings.temperature === temperature &&
-    check.settings.max_new_tokens === maxNew &&
-    (check.settings.marker ?? "strict") === marker;
+    check.settings.max_new_tokens === maxNew;
   const checkStale = check !== null && (updatesSinceCheck !== 0 || !checkSettingsMatch);
   const staleReason =
     updatesSinceCheck > 0
@@ -702,40 +649,6 @@ export default function RLPage() {
           </div>
           <div className="card">
             <fieldset disabled={isRunning} style={{ border: 0, padding: 0, margin: 0 }}>
-              <div role="radiogroup" aria-label="Marker" className="grid-2" style={{ marginBottom: 16 }}>
-                {(Object.keys(MARKERS) as Marker[]).map((key) => (
-                  <label
-                    key={key}
-                    style={{
-                      display: "block",
-                      padding: "12px 14px",
-                      borderRadius: 10,
-                      cursor: "pointer",
-                      border: `2px solid ${marker === key ? "var(--accent)" : "var(--stroke-strong)"}`,
-                    }}
-                  >
-                    <span style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
-                      <input
-                        type="radio"
-                        name="marker"
-                        value={key}
-                        checked={marker === key}
-                        onChange={() => setMarker(key)}
-                        style={{ width: "auto" }}
-                      />
-                      {MARKERS[key].name}
-                    </span>
-                    <span style={{ display: "block", marginTop: 6, color: "var(--ink-2)", textTransform: "none" }}>
-                      {MARKERS[key].explains}
-                    </span>
-                  </label>
-                ))}
-              </div>
-              {sessionId && updatesApplied > 0 && (
-                <p style={{ marginTop: 0, color: "var(--ink-2)" }}>
-                  A new marker takes effect from the next update, on the model as it is now. Nothing is reloaded.
-                </p>
-              )}
               <div className="grid-2">
                 <RangeSlider
                   label="Digits per number"
@@ -788,18 +701,10 @@ export default function RLPage() {
                     label="Max new tokens"
                     value={maxNew}
                     min={8}
-                    max={160}
+                    max={48}
                     step={2}
                     onChange={setMaxNew}
                     valueLabel={String(maxNew)}
-                  />
-                  <RangeSlider
-                    label="Room for answers (× a right answer's length)"
-                    value={room}
-                    min={1}
-                    max={8}
-                    onChange={setRoom}
-                    valueLabel={`${room}×`}
                   />
                   {maxNewTooFew && (
                     <p className="run-note is-warning" role="alert">
@@ -1014,14 +919,11 @@ export default function RLPage() {
               <>
                 <div className="grid-3" style={{ marginBottom: 12 }}>
                   <StatCard
-                    label={`Full marks (${MARKERS[latest.marker ?? "strict"].name.toLowerCase()})`}
-                    value={pct(latest.marks_rate ?? latest.correct_rate)}
+                    label="Mean reward"
+                    value={latest.mean_reward.toFixed(3)}
                   />
-                  <StatCard label="Truly correct" value={pct(latest.correct_rate)} />
-                  <StatCard
-                    label="Digits per answer"
-                    value={latest.digits_per_answer !== undefined ? latest.digits_per_answer.toFixed(1) : "-"}
-                  />
+                  <StatCard label="Formatted" value={pct(latest.format_rate)} />
+                  <StatCard label="Correct" value={pct(latest.correct_rate)} />
                 </div>
                 {latest.update && (
                   <div className="grid-3" style={{ marginBottom: 12 }}>
@@ -1044,10 +946,8 @@ export default function RLPage() {
                     <summary>
                       {g.summary.question.replace(/\n/g, " ")} →{" "}
                       {g.summary.target} ·{" "}
-                      {g.answers.filter((a) => a.full_marks ?? a.correct).length}/
-                      {g.answers.length} full marks ·{" "}
                       {g.answers.filter((a) => a.correct).length}/
-                      {g.answers.length} truly correct · group mean{" "}
+                      {g.answers.length} correct · group mean{" "}
                       {g.summary.mean.toFixed(2)}
                     </summary>
                     <div className="expander-content">
@@ -1057,21 +957,14 @@ export default function RLPage() {
                           zero. This group teaches nothing.
                         </p>
                       )}
-                      {g.answers.map((a, ai) => {
-                        // Full marks for a wrong answer: the marker was fooled.
-                        const fooled = Boolean(a.full_marks) && !a.correct;
-                        return (
+                      {g.answers.map((a, ai) => (
                         <div
                           key={ai}
                           className="flex-between"
-                          data-fooled={fooled || undefined}
                           style={{
                             gap: 12,
-                            padding: fooled ? "4px 8px" : "4px 0",
+                            padding: "4px 0",
                             borderBottom: "1px solid var(--stroke)",
-                            ...(fooled
-                              ? { background: "rgba(250, 204, 21, 0.15)", outline: "2px solid #facc15", borderRadius: 6 }
-                              : {}),
                           }}
                         >
                           <div
@@ -1101,14 +994,13 @@ export default function RLPage() {
                             className="badge"
                             style={{ whiteSpace: "nowrap" }}
                           >
-                            marker: {a.full_marks ?? a.correct ? "full marks" : a.format_ok ? "part marks" : "no tags"} ·
-                            really: {a.correct ? "right" : "wrong"} · r={a.reward.toFixed(1)} · A=
+                            {a.correct ? "✓" : a.format_ok ? "✗" : "no tags"} ·
+                            r={a.reward.toFixed(1)} · A=
                             {a.advantage >= 0 ? "+" : ""}
                             {a.advantage.toFixed(2)}
                           </span>
                         </div>
-                        );
-                      })}
+                      ))}
                     </div>
                   </details>
                 ))}
@@ -1133,51 +1025,41 @@ export default function RLPage() {
           <div className="card">
             <div className="grid-3" style={{ marginBottom: 12 }}>
               <StatCard label="Updates applied" value={updatesApplied} />
-              <StatCard label="Marks awarded (last 10)" value={lastPoint ? pct(lastPoint.marks_avg) : "-"} />
-              <StatCard label="Truly correct (last 10)" value={lastPoint ? pct(lastPoint.correct_avg) : "-"} />
+              <StatCard
+                label="Correct (last 10)"
+                value={
+                  chartData.length
+                    ? pct(chartData[chartData.length - 1].correct_avg)
+                    : "-"
+                }
+              />
+              <StatCard
+                label={autoChecks.length ? "Unseen correct (last check)" : "Drift from start (KL)"}
+                value={
+                  autoChecks.length
+                    ? pct(autoChecks[autoChecks.length - 1].correct_rate)
+                    : history.length
+                    ? history[history.length - 1].kl.toFixed(4)
+                    : "-"
+                }
+              />
             </div>
-            <div style={{ display: "flex", gap: 16, alignItems: "stretch", flexWrap: "wrap" }}>
-              <div style={{ flex: "1 1 480px", minWidth: 0 }}>
-                <LineChart
-                  data={chartData}
-                  xKey="step"
-                  xLabel="update"
-                  yDomain={[0, 1]}
-                  referenceLines={switchLines}
-                  lines={[
-                    { dataKey: "marks_avg", name: "Marks awarded", color: "#f97316", width: 5 },
-                    { dataKey: "correct_avg", name: "Truly correct", color: "#38bdf8", width: 5 },
-                    ...(autoChecks.length
-                      ? [{ dataKey: "unseen", name: "Unseen problems correct (held-out check)", color: "#4ade80" }]
-                      : []),
-                  ]}
-                />
-              </div>
-              <div
-                aria-label="Digits per answer, last 10 updates"
-                style={{
-                  flex: "0 0 200px",
-                  display: "flex",
-                  flexDirection: "column",
-                  justifyContent: "center",
-                  alignItems: "center",
-                  borderRadius: 12,
-                  border: "1px solid var(--stroke-strong)",
-                  padding: 16,
-                  textAlign: "center",
-                }}
-              >
-                <div style={{ fontSize: "3.5rem", fontWeight: 700, lineHeight: 1, fontVariantNumeric: "tabular-nums" }}>
-                  {lastPoint ? lastPoint.digits_avg.toFixed(1) : "-"}
-                </div>
-                <div style={{ marginTop: 8, color: "var(--ink-2)" }}>digits per answer, last 10 updates</div>
-              </div>
-            </div>
-            <p style={{ color: "var(--ink-2)" }}>
-              <b>Marks awarded</b> is the share of answers the active marker gave full marks; <b>truly correct</b> is
-              the share exactly right inside the tags. With the strict marker the two lines are the same. If they
-              split, the model is earning marks without getting sums right, and its answers usually grow longer.
-            </p>
+            <LineChart
+              data={chartData}
+              xKey="step"
+              xLabel="update"
+              yDomain={[0, 1]}
+              lines={[
+                {
+                  dataKey: "correct_avg",
+                  name: "Correct (avg of 10)",
+                  color: "var(--accent)",
+                },
+                ...(autoChecks.length
+                  ? [{ dataKey: "unseen", name: "Unseen problems correct (held-out check)", color: "#4ade80" }]
+                  : []),
+              ]}
+            />
             <LineChart
               data={chartData}
               xKey="step"
@@ -1193,7 +1075,7 @@ export default function RLPage() {
             <p style={{ marginBottom: 0 }}>
               These are the problems the model is training on, so they are not a
               clean measure of learning. Every update draws new ones, and some
-              are harder than others, so the lines wobble. Use the
+              are harder than others, so the line wobbles. Use the
               held-out check below, or turn on the automatic one above, to see
               whether the model really improved.
             </p>
@@ -1236,8 +1118,7 @@ export default function RLPage() {
                 aria-label={checkStale ? "Out-of-date held-out check" : "Held-out check"}
               >
                 <p style={{ margin: "0 0 8px", color: "var(--ink-2)" }}>
-                  Correct means exactly right inside the tags, whichever marker is training. Measured at{" "}
-                  {check.settings.digits} digit{check.settings.digits === 1 ? "" : "s"} per number (every
+                  Measured at {check.settings.digits} digit{check.settings.digits === 1 ? "" : "s"} per number (every
                   problem uses numbers of exactly that many digits), temperature{" "}
                   {check.settings.temperature.toFixed(2)}, {check.settings.max_new_tokens} max new tokens,{" "}
                   {check.settings.samples} answers per problem.
@@ -1253,7 +1134,6 @@ export default function RLPage() {
                       <th>Problems</th>
                       <th>Starting model</th>
                       <th>Current model · after {plural(check.step, "update")}</th>
-                      <th>Current model&apos;s marks · {MARKERS[check.settings.marker ?? "strict"].name.toLowerCase()}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1273,7 +1153,6 @@ export default function RLPage() {
                           </td>
                           <td>{ref ? `${pct(ref.correct_rate)} correct` : "-"}</td>
                           <td>{cur ? `${pct(cur.correct_rate)} correct` : "-"}</td>
-                          <td>{cur ? `${pct(cur.marks_rate ?? cur.correct_rate)} full marks` : "-"}</td>
                         </tr>
                       );
                     })}

@@ -1058,9 +1058,10 @@ export default function FinetunePage() {
             dataset === "arithmetic" && !dataFile ? (
               <p style={{ color: "var(--ink-2)", marginBottom: 0 }}>
                 Leave the prompt empty to use a problem that training never sees. Each sample is marked right or wrong,
-                and each also scores the model on 32 more unseen problems, answering each once with its likeliest
-                tokens: <b>format</b> counts answers inside <code>&lt;answer&gt;</code> tags, <b>correct</b> counts
-                right sums. RL needs a model that gets some of them right.
+                and each also scores the model on unseen problems, 32 with 2-digit numbers (the size the RL demo uses)
+                and 32 with 3-digit numbers, answering each once with its likeliest tokens: <b>format</b> counts answers
+                inside <code>&lt;answer&gt;</code> tags, <b>correct</b> counts right sums. RL needs a model that gets
+                some of the 2-digit ones right.
               </p>
             ) : null
           }
@@ -1236,25 +1237,33 @@ const verdict = (mark: { format_ok: boolean; correct: boolean }, target: number)
     : `✗ No <answer> tags: the answer is ${spell(target)}`;
 
 /**
- * The score and right/wrong marks that arithmetic samples carry; nothing for
- * other datasets. The score counts each problem's likeliest answer, so the
+ * The scores and right/wrong marks that arithmetic samples carry; nothing for
+ * other datasets. Each score is labelled with the size of number it counts:
+ * 2-digit sums, as in the RL demo, first and largest, then 3-digit sums, which
+ * small models find much harder. The scores count each problem's likeliest answer, so the
  * likeliest answer to the shown question is printed too, and it always agrees
  * with the score. The sample beneath is drawn at temperature 0.8, so it can
  * differ, and is marked on its own.
  */
 function ArithmeticSampleExtras({ sample }: { sample: SamplePayload }) {
-  const { score, answer, likeliest } = sample;
-  if (!score && !answer) return null;
+  const { scores, answer, likeliest } = sample;
+  if (!scores && !answer) return null;
   return (
     <div style={{ marginBottom: 12 }}>
-      {score && (
+      {scores?.map((score, i) => (
         <div
-          style={{ fontSize: "1.6rem", fontWeight: 700, fontVariantNumeric: "tabular-nums" }}
+          key={score.digits}
+          style={{
+            fontSize: i === 0 ? "1.6rem" : "1.2rem",
+            fontWeight: i === 0 ? 700 : 600,
+            color: i === 0 ? undefined : "var(--ink-2)",
+            fontVariantNumeric: "tabular-nums",
+          }}
           title={`${score.total} problems training never sees, each answered once`}
         >
-          format {score.format}/{score.total} · correct {score.correct}/{score.total}
+          {score.digits}-digit sums: format {score.format}/{score.total} · correct {score.correct}/{score.total}
         </div>
-      )}
+      ))}
       {answer && likeliest && (
         <div
           style={{ fontSize: "1.2rem", fontWeight: 600, marginTop: 4, color: likeliest.correct ? "#4ade80" : "#f87171" }}

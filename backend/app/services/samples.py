@@ -110,8 +110,12 @@ def generate_sample(
 
 # ---------------------------------------------------------------- arithmetic
 
-# How many unseen problems the fine-tuning page scores at every sample.
+# How many unseen problems the fine-tuning page scores at every sample, for
+# each size of number: 2 digits, as in the RL demo, and 3, the largest in the
+# fine-tuning data. A model that is good at 2-digit sums can still miss most
+# 3-digit ones, so each score is shown with its size.
 SCORE_PROBLEMS = 32
+SCORE_DIGITS = (2, SFT_MAX_DIGITS)
 
 SampleExtras = Callable[[torch.nn.Module, Any, torch.device, dict[str, Any]], dict[str, Any]]
 
@@ -130,28 +134,37 @@ def arithmetic_sample_extras(tokenizer) -> SampleExtras:
     - "likeliest": the model's likeliest answer to the same question, and
       whether it is right. The sample is drawn at a temperature and can
       differ; the likeliest answer is what the score counts, so the two agree.
-    - "score": how many of a fixed set of unseen problems the model answers in
-      the right format, and how many it gets right, taking the likeliest token
-      each time so the score doesn't wobble with chance.
+    - "scores": for 2-digit and for 3-digit sums, how many of a fixed set of
+      unseen problems the model answers in the right format, and how many it
+      gets right, taking the likeliest token each time so the score doesn't
+      wobble with chance.
 
     Scored with RL's own reward function, so "correct" means the same here as
     on the RL page.
     """
-    problems = eval_problems(SFT_MAX_DIGITS, held_out=True, n=SCORE_PROBLEMS)
-    max_new = token_lengths(tokenizer, SFT_MAX_DIGITS)["answer"] + LENGTH_MARGIN
+    sets = [
+        (d, eval_problems(d, held_out=True, n=SCORE_PROBLEMS),
+         token_lengths(tokenizer, d)["answer"] + LENGTH_MARGIN)
+        for d in SCORE_DIGITS
+    ]
 
     def extras(model, tokenizer, device, sample: dict[str, Any]) -> dict[str, Any]:
-        texts = greedy_answers(model, tokenizer, device, problems, max_new)
-        out: dict[str, Any] = {"score": score_answers(problems, texts)}
+        answered: dict[tuple[int, int], str] = {}
+        scores = []
+        for digits, problems, max_new in sets:
+            texts = greedy_answers(model, tokenizer, device, problems, max_new)
+            answered.update(zip(problems, texts))
+            scores.append({"digits": digits, **score_answers(problems, texts)})
+        out: dict[str, Any] = {"scores": scores}
         numbers = parse_prompt(sample.get("prompt", ""))
         if numbers is not None:
             target = sum(numbers)
             _, format_ok, correct = reward_fn(sample.get("text", ""), target)
             out["answer"] = {"target": target, "format_ok": format_ok, "correct": correct}
             # The default question is one of the scored ones: reuse its answer.
-            if numbers in problems:
-                likeliest = texts[problems.index(numbers)]
-            else:
+            likeliest = answered.get(numbers)
+            if likeliest is None:
+                max_new = max(m for _, _, m in sets)
                 (likeliest,) = greedy_answers(model, tokenizer, device, [numbers], max_new)
             _, format_ok, correct = reward_fn(likeliest, target)
             out["likeliest"] = {"text": likeliest, "format_ok": format_ok, "correct": correct}

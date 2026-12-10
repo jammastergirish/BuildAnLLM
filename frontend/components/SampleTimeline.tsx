@@ -17,7 +17,8 @@ export type SamplePayload = {
   answer?: { target: number; format_ok: boolean; correct: boolean };
   // The model's likeliest answer to the same question: what the score counts.
   likeliest?: { text: string; format_ok: boolean; correct: boolean };
-  score?: { format: number; correct: number; total: number };
+  // One score per size of number: 2-digit sums (as in the RL demo) and 3-digit.
+  scores?: { digits: number; format: number; correct: number; total: number }[];
 };
 
 const REPLAY_STEP_MS = 1500;

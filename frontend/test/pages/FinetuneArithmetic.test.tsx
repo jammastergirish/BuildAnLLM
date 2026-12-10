@@ -107,7 +107,11 @@ describe("FinetunePage with the arithmetic dataset", () => {
     await waitFor(() => expect(fetchJsonMock).toHaveBeenCalledWith("/api/jobs/current"));
     const sample = (iter: number, text: string, correct: number, answer: object, likeliest?: object) => ({
       iter, elapsed_time: iter, on_demand: false, prompt: HELD_OUT_PROMPT, text,
-      score: { format: 32, correct, total: 32 }, answer, likeliest,
+      scores: [
+        { digits: 2, format: 32, correct: correct + 10, total: 32 },
+        { digits: 3, format: 32, correct, total: 32 },
+      ],
+      answer, likeliest,
     });
     act(() => {
       streamHandler!("snapshot", {
@@ -122,7 +126,9 @@ describe("FinetunePage with the arithmetic dataset", () => {
         ],
       });
     });
-    expect(await screen.findAllByText("format 32/32 · correct 9/32")).not.toHaveLength(0);
+    // Both sizes of sum, each labelled.
+    expect(await screen.findAllByText("2-digit sums: format 32/32 · correct 19/32")).not.toHaveLength(0);
+    expect(screen.getAllByText("3-digit sums: format 32/32 · correct 9/32")).not.toHaveLength(0);
     expect(screen.getAllByText("✗ Wrong: the answer is 1 2 0 9").length).toBeGreaterThan(0);
     const likeliest = screen.getByText((_, el) => el?.tagName === "DIV" && /^Likeliest answer:/.test(el.textContent ?? ""));
     expect(likeliest).toHaveTextContent("Likeliest answer: <answer>1 2 0 8</answer> · ✗ Wrong: the answer is 1 2 0 9");

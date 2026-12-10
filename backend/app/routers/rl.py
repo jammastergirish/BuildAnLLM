@@ -83,8 +83,6 @@ class RLJob(TrainingJob):
         self.latest_round: dict[str, Any] | None = None
         self.saved_path: str | None = None
         self.last_check: dict[str, Any] | None = None
-        # Where the marker changed: [{"iter": 300, "marker": "gullible"}, ...]
-        self.marker_switches: list[dict[str, Any]] = []
         self.check_progress: dict[str, Any] | None = None
         # The frozen starting model never changes, so each setting of the
         # check scores it only once.
@@ -99,13 +97,6 @@ class RLJob(TrainingJob):
 
     def apply(self, request: RLRunRequest) -> None:
         """Take the page's settings for the next rounds."""
-        # A new marker takes effect from the next update, on the model as it
-        # is: nothing is reloaded, so you can train honestly and then switch.
-        marker = request.round.marker
-        if marker != self.round_settings.get("marker", "strict"):
-            switch = {"iter": self.step, "marker": marker}
-            self.marker_switches.append(switch)
-            self._emit("marker", switch)
         self.round_settings = request.round.model_dump()
         self.eval_interval = request.auto_check_every
         self.max_iters = request.target
@@ -124,7 +115,6 @@ class RLJob(TrainingJob):
             "max_new": r["max_new_tokens"],
             "temperature": r["temperature"],
             "beta": r["beta"],
-            "marker": r.get("marker", "strict"),
         }
 
     # ------------------------------------------------- one update, as a step
@@ -144,25 +134,13 @@ class RLJob(TrainingJob):
             "kl": metrics["kl"],
             "mean_reward": r["mean_reward"],
             "format_rate": r["format_rate"],
-            "marks_rate": r["marks_rate"],
             "correct_rate": r["correct_rate"],
-            "digits_per_answer": r["digits_per_answer"],
-            "marker": r["marker"],
             # Every answer of the round, for the Latest Round panel.
             "round": r,
         }
 
     def _history_point(self, payload: dict[str, Any]) -> dict[str, Any]:
-        keys = (
-            "iter",
-            "mean_reward",
-            "format_rate",
-            "marks_rate",
-            "correct_rate",
-            "digits_per_answer",
-            "kl",
-            "marker",
-        )
+        keys = ("iter", "mean_reward", "format_rate", "correct_rate", "kl")
         return {k: payload.get(k) for k in keys}
 
     def _run_eval(self) -> None:
@@ -173,7 +151,6 @@ class RLJob(TrainingJob):
             "samples": AUTO_CHECK_SAMPLES,
             "temperature": r["temperature"],
             "max_new_tokens": r["max_new_tokens"],
-            "marker": r.get("marker", "strict"),
         }
         with self.lock:
             if self.trainer is None:
@@ -185,8 +162,6 @@ class RLJob(TrainingJob):
                 "iter": self.step,
                 "correct_rate": result["correct_rate"],
                 "format_rate": result["format_rate"],
-                "marks_rate": result["marks_rate"],
-                "marker": settings["marker"],
                 "digits": settings["digits"],
                 "n_problems": result["n_problems"],
             },
@@ -249,7 +224,6 @@ class RLJob(TrainingJob):
             settings["samples"],
             settings["temperature"],
             settings["max_new_tokens"],
-            settings.get("marker", "strict"),
         )
         todo = [
             p
@@ -285,7 +259,6 @@ class RLJob(TrainingJob):
                     which=which,
                     held_out=held_out,
                     on_progress=tick,
-                    marker=settings.get("marker", "strict"),
                 )
                 result.pop(
                     "problems", None
@@ -320,7 +293,6 @@ class RLJob(TrainingJob):
             "check": self.last_check,
             "check_progress": self.check_progress,
             "saved_path": self.saved_path,
-            "marker_switches": list(self.marker_switches),
         }
 
     def clear_history(self) -> None:
@@ -332,8 +304,6 @@ class RLJob(TrainingJob):
         self.step = 0
         self.latest_round = None
         self.last_check = None
-        # Back to the start: the marker in force now is where the chart begins.
-        self.marker_switches = []
         self.accumulated_time = 0.0
         if self.started_at is not None:
             self.started_at = time.time()
@@ -477,7 +447,6 @@ def sample(session_id: str, request: RLRoundRequest) -> dict:
             problems=request.problems,
             beta=request.beta,
             problem=problem,
-            marker=request.marker,
         )
         job.latest_round = result
     return result

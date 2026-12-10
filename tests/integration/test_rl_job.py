@@ -176,46 +176,6 @@ def test_automatic_check_and_reset(client):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("marker", ["strict", "gullible"])
-def test_every_answer_is_scored_both_ways(client, marker):
-    api, checkpoint_id = client
-    sid = api.post("/api/rl/sessions", json={"checkpoint_id": checkpoint_id}).json()["session_id"]
-    metrics = api.post(f"/api/rl/sessions/{sid}/step", json={"round": {**ROUND, "marker": marker}}).json()["metrics"]
-    answers = [a for g in metrics["round"]["groups"] for a in g["answers"]]
-    assert metrics["marker"] == marker
-    assert all({"full_marks", "correct", "digits"} <= a.keys() for a in answers)
-    assert metrics["marks_rate"] == sum(a["full_marks"] for a in answers) / len(answers)
-    assert metrics["correct_rate"] == sum(a["correct"] for a in answers) / len(answers)
-    assert metrics["digits_per_answer"] == sum(a["digits"] for a in answers) / len(answers)
-    if marker == "strict":  # full marks from the strict marker means right
-        assert all(a["full_marks"] == a["correct"] for a in answers)
-    check = api.post(
-        f"/api/rl/sessions/{sid}/check",
-        json={"digits": 1, "samples": 1, "temperature": 1.0, "max_new_tokens": 24, "marker": marker},
-    ).json()
-    assert all("marks_rate" in r and r["marker"] == marker for r in check["results"])
-
-
-@pytest.mark.integration
-def test_switching_marker_mid_session_keeps_the_model(client):
-    api, checkpoint_id = client
-    sid = api.post("/api/rl/sessions", json={"checkpoint_id": checkpoint_id}).json()["session_id"]
-    api.post(f"/api/rl/sessions/{sid}/step", json={"round": ROUND})
-    api.post(f"/api/rl/sessions/{sid}/step", json={"round": {**ROUND, "marker": "gullible"}})
-    snap = api.get(f"/api/rl/sessions/{sid}/snapshot").json()
-    assert snap["job"]["job_id"] == sid and snap["job"]["iter"] == 2  # same session, carried on
-    assert snap["marker_switches"] == [{"iter": 1, "marker": "gullible"}]
-    assert [p["marker"] for p in snap["metrics"]] == ["strict", "gullible"]
-    assert snap["latest_round"]["marker"] == "gullible"
-
-    # Switching back is recorded too; resetting the weights clears the record.
-    api.post(f"/api/rl/sessions/{sid}/step", json={"round": ROUND})
-    assert api.get(f"/api/rl/sessions/{sid}/snapshot").json()["marker_switches"][-1] == {"iter": 2, "marker": "strict"}
-    api.post(f"/api/rl/sessions/{sid}/reset")
-    assert api.get(f"/api/rl/sessions/{sid}/snapshot").json()["marker_switches"] == []
-
-
-@pytest.mark.integration
 def test_arithmetic_sample_extras_score_and_mark(client):
     from backend.app.services.samples import (
         SCORE_PROBLEMS,
@@ -240,10 +200,10 @@ def test_arithmetic_sample_extras_score_and_mark(client):
         {"prompt": prompt, "text": f"<answer>{' '.join(str(a + b))}</answer>"},
     )
     assert extras["answer"] == {"target": a + b, "format_ok": True, "correct": True}
-    assert extras["score"]["total"] == SCORE_PROBLEMS
+    # Scored on 2-digit sums, as in the RL demo, and on 3-digit ones.
+    assert [x["digits"] for x in extras["scores"]] == [2, 3]
+    assert all(x["total"] == SCORE_PROBLEMS for x in extras["scores"])
     # The likeliest answer to the shown problem is one of those the score counted.
     assert extras["likeliest"]["text"] is not None
     assert set(extras["likeliest"]) == {"text", "format_ok", "correct"}
-    assert (
-        0 <= extras["score"]["correct"] <= extras["score"]["format"] <= SCORE_PROBLEMS
-    )
+    assert all(0 <= x["correct"] <= x["format"] <= SCORE_PROBLEMS for x in extras["scores"])
