@@ -21,7 +21,12 @@ vi.mock("../../lib/useScrollSpy", () => ({
   useScrollSpy: () => ({ activeSection: "", setActiveSection: vi.fn() }),
 }));
 vi.mock("../../components/LineChart", () => ({
-  default: ({ lines }: { lines: { name: string }[] }) => <div data-testid="linechart">{lines.map((l) => l.name).join("|")}</div>,
+  default: ({ lines, referenceLines = [] }: { lines: { name: string }[]; referenceLines?: { x: number; label: string }[] }) => (
+    <div data-testid="linechart">
+      {lines.map((l) => l.name).join("|")}
+      {referenceLines.map((r) => ` [line at ${r.x}: ${r.label}]`).join("")}
+    </div>
+  ),
 }));
 vi.mock("../../components/MarkdownBlock", () => ({ default: () => <div /> }));
 vi.mock("../../lib/api", async () => {
@@ -83,7 +88,7 @@ async function reattach(snapshot: Record<string, unknown>) {
     streamHandler!("snapshot", {
       job: job(100),
       session: SESSION,
-      settings: { load: { checkpoint_id: CKPT }, round: { digits: 3, group: 8, problems: 8, temperature: 1, max_new_tokens: 28, beta: 0.02 }, target: 300 },
+      settings: { load: { checkpoint_id: CKPT }, round: { digits: 3, group: 8, problems: 8, temperature: 1, max_new_tokens: 28, beta: 0.02, marker: "strict" }, target: 300 },
       metrics: [],
       evals: [],
       ...snapshot,
@@ -99,12 +104,15 @@ describe("RLPage", () => {
     streamHandler = null;
   });
 
-  it("fits max new tokens to a character tokenizer, and again when the digits change", async () => {
+  it("fits max new tokens to a character tokenizer: room for answers 4x a right one, refitted when the digits change", async () => {
     mockServer(CHARACTER_LENGTHS);
     await selectCheckpoint();
-    // "<answer>1 9 9 8</answer>" is 24 characters; plus a margin of 4.
-    await waitFor(() => expect(slider("Max new tokens").value).toBe("28"));
+    // "<answer>1 9 9 8</answer>" is 24 characters; 4x that is 96.
+    await waitFor(() => expect(slider("Max new tokens").value).toBe("96"));
     fireEvent.change(slider("Digits per number"), { target: { value: "4" } });
+    await waitFor(() => expect(slider("Max new tokens").value).toBe("104"));
+    // At 1x, just the answer plus the margin of 4.
+    fireEvent.change(slider("Room for answers (× a right answer's length)"), { target: { value: "1" } });
     await waitFor(() => expect(slider("Max new tokens").value).toBe("30"));
     expect(screen.queryByRole("alert")).toBeNull();
   });
@@ -112,13 +120,13 @@ describe("RLPage", () => {
   it("fits max new tokens to the GPT-2 tokenizer", async () => {
     mockServer(TIKTOKEN_LENGTHS);
     await selectCheckpoint();
-    await waitFor(() => expect(slider("Max new tokens").value).toBe("14"));
+    await waitFor(() => expect(slider("Max new tokens").value).toBe("40"));
   });
 
   it("warns when max new tokens can't hold a whole answer", async () => {
     mockServer(CHARACTER_LENGTHS);
     await selectCheckpoint();
-    await waitFor(() => expect(slider("Max new tokens").value).toBe("28"));
+    await waitFor(() => expect(slider("Max new tokens").value).toBe("96"));
     fireEvent.change(slider("Max new tokens"), { target: { value: "16" } });
     expect(screen.getByRole("alert")).toHaveTextContent("16 tokens is too few");
     expect(screen.getByRole("alert")).toHaveTextContent("takes 24 tokens");
@@ -137,7 +145,11 @@ describe("RLPage", () => {
       expect(fetchJsonMock).toHaveBeenCalledWith("/api/rl/sessions/rl-1/run", expect.anything())
     );
     const [, init] = fetchJsonMock.mock.calls.find(([path]) => path === "/api/rl/sessions/rl-1/run")!;
-    expect(JSON.parse(init!.body as string)).toMatchObject({ target: 300, auto_check_every: 0, round: { max_new_tokens: 28 } });
+    expect(JSON.parse(init!.body as string)).toMatchObject({
+      target: 300,
+      auto_check_every: 0,
+      round: { max_new_tokens: 96, marker: "strict" },
+    });
 
     act(() => {
       streamHandler!("status", job(0, "running"));
@@ -184,5 +196,56 @@ describe("RLPage", () => {
     });
     expect((await screen.findAllByTestId("linechart"))[0]).toHaveTextContent("Unseen problems correct (held-out check)");
     expect(screen.getByRole("checkbox")).toBeChecked();
+  });
+
+  it("switches marker while paused without reloading, and marks the switch on the chart", async () => {
+    await reattach({
+      metrics: [1, 2].map((iter) => ({ iter, mean_reward: 1, format_rate: 1, marks_rate: 0.5, correct_rate: 0.5, digits_per_answer: 3, kl: 0, marker: "strict" })),
+    });
+    fireEvent.click(screen.getByRole("radio", { name: /Gullible marker/ }));
+    expect(screen.getByText(/Nothing is reloaded/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(fetchJsonMock).toHaveBeenCalledWith("/api/rl/sessions/rl-1/run", expect.anything()));
+    const [, init] = fetchJsonMock.mock.calls.find(([path]) => path === "/api/rl/sessions/rl-1/run")!;
+    expect(JSON.parse(init!.body as string).round.marker).toBe("gullible");
+    // Same session: nothing was loaded again.
+    expect(fetchJsonMock).not.toHaveBeenCalledWith("/api/rl/sessions", expect.anything());
+
+    act(() => streamHandler!("marker", { iter: 100, marker: "gullible" }));
+    expect(screen.getAllByTestId("linechart")[0]).toHaveTextContent("[line at 100: Gullible marker from here]");
+    expect(screen.getAllByTestId("linechart")[0]).toHaveTextContent("Marks awarded|Truly correct");
+  });
+
+  it("shows both verdicts for each answer, highlights fooled ones, and the digits per answer", async () => {
+    const answer = (text: string, full_marks: boolean, correct: boolean) => ({
+      text, tokens: [text], n_tokens: text.length, reward: full_marks ? 1.5 : 0.3, format_ok: true,
+      full_marks, correct, advantage: 0, digits: text.replace(/\D/g, "").length,
+    });
+    await reattach({
+      metrics: [{ iter: 100, mean_reward: 1, format_rate: 1, marks_rate: 1, correct_rate: 0.5, digits_per_answer: 6, kl: 0, marker: "gullible" }],
+      latest_round: {
+        groups: [{
+          answers: [answer("<answer>7 7</answer>", true, true), answer("<answer>3 7 7 2 8 5</answer>", true, false)],
+          summary: { question: "Q: What is 4 2 + 3 5?\nA: ", a: 42, b: 35, target: 77, mean: 1.5, std: 0, format_rate: 1, correct_rate: 0.5, gen_secs: 0.1 },
+        }],
+        update: null, step: 100, trained: true, marker: "gullible",
+        format_rate: 1, marks_rate: 1, correct_rate: 0.5, digits_per_answer: 4, mean_reward: 1.5,
+      },
+    });
+    expect(await screen.findByText(/marker: full marks · really: wrong/)).toBeInTheDocument();
+    expect(screen.getByText(/marker: full marks · really: right/)).toBeInTheDocument();
+    expect(document.querySelectorAll("[data-fooled]")).toHaveLength(1);
+    expect(screen.getByText(/2\/2 full marks · 1\/2 truly correct/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Digits per answer, last 10 updates")).toHaveTextContent("6.0");
+  });
+
+  it("reports marks under the active marker beside the truth in the held-out check", async () => {
+    const gullibleCheck = check(100);
+    gullibleCheck.settings = { ...gullibleCheck.settings, marker: "gullible" } as typeof gullibleCheck.settings;
+    gullibleCheck.results = gullibleCheck.results.map((r) => ({ ...r, marks_rate: 0.9 }));
+    await reattach({ check: gullibleCheck });
+    expect(await screen.findByText("Current model's marks · gullible marker")).toBeInTheDocument();
+    expect(screen.getAllByText("90.0% full marks")).toHaveLength(2);
+    expect(screen.getAllByText("30.0% correct").length).toBeGreaterThan(0);
   });
 });

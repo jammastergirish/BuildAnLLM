@@ -14,6 +14,13 @@ describe("arithmetic length limits", () => {
     expect(rlNewTokensLimit(TIKTOKEN_LENGTHS, 4)).toEqual({ needed: 11, suggested: 16 });
   });
 
+  it("leaves room for answers several times longer than a right one", () => {
+    expect(rlNewTokensLimit(CHARACTER_LENGTHS, 2, 4)).toEqual({ needed: 22, suggested: 88 });
+    expect(rlNewTokensLimit(TIKTOKEN_LENGTHS, 3, 4)).toEqual({ needed: 10, suggested: 40 });
+    // Never less than the answer plus its margin.
+    expect(rlNewTokensLimit(TIKTOKEN_LENGTHS, 3, 1)).toEqual({ needed: 10, suggested: 14 });
+  });
+
   it("gives no limit when the tokenizer can't write the prompt", () => {
     const cannot = { problem: "never seen '+'" };
     expect(sftLengthLimit(cannot)).toBeNull();

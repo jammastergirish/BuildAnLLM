@@ -15,6 +15,8 @@ export type SamplePayload = {
   // Arithmetic fine-tuning only: whether this answer is right, and how many
   // of a fixed set of unseen problems the model answered at this step.
   answer?: { target: number; format_ok: boolean; correct: boolean };
+  // The model's likeliest answer to the same question: what the score counts.
+  likeliest?: { text: string; format_ok: boolean; correct: boolean };
   score?: { format: number; correct: number; total: number };
 };
 
