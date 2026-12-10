@@ -31,7 +31,10 @@ from backend.app.core.jobs import free_device_memory
 from backend.app.core.state import rl_registry
 from backend.app.schemas.rl import RLEvalRequest, RLRoundRequest, RLSessionRequest
 from backend.app.services.checkpoints import resolve_checkpoint_path
-from backend.app.services.tokenizers import load_tokenizer_for_checkpoint
+from backend.app.services.tokenizers import (  # noqa: F401 - tokenizer_problem is used by tests too
+    load_tokenizer_for_checkpoint,
+    tokenizer_problem,
+)
 
 router = APIRouter(prefix="/api/rl", dependencies=[Depends(block_if_demo)])
 
@@ -136,27 +139,6 @@ class RLSession:
         rl_registry.remove(self.session_id)
         del trainer
         free_device_memory()
-
-
-def tokenizer_problem(tokenizer) -> str | None:
-    """Why this tokenizer cannot do the task, or None if it can.
-
-    The task needs digits, '+', '?', a newline and the <answer> tags. A
-    tokenizer trained only on a novel may have no tokens for some of these,
-    and then the prompt and the tags come back garbled.
-    """
-    sample = format_prompt(42, 35) + format_answer(77)
-    try:
-        decoded = tokenizer.decode(tokenizer.encode(sample))
-    except Exception as exc:  # e.g. a character tokenizer missing '<'
-        return f"The tokenizer cannot encode the arithmetic prompt ({exc})."
-    if decoded != sample:
-        return (
-            "This checkpoint's tokenizer cannot represent the arithmetic prompt: "
-            f"{sample!r} comes back as {decoded!r}. Use a checkpoint trained with "
-            "the GPT-2 (tiktoken) tokenizer."
-        )
-    return None
 
 
 def _get(session_id: str) -> RLSession:

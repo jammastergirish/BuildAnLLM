@@ -1020,3 +1020,24 @@ def test_stop_ends_the_job_and_frees_the_model(real_pretrain_client: TestClient)
     assert model_ref() is None  # the model has been freed
     assert real_pretrain_client.get(f"/api/pretrain/jobs/{job_id}").status_code == 404
     assert real_pretrain_client.get("/api/jobs/current").json()["job"] is None
+
+
+def test_arithmetic_sft_refuses_a_tokenizer_that_cannot_write_the_prompt(
+    api_client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    """Clear message instead of a bare KeyError from the dataset."""
+    import backend.app.routers.finetune as finetune
+    from pretraining.tokenization.tokenizer import CharacterTokenizer
+
+    monkeypatch.setattr(
+        finetune, "load_tokenizer_for_checkpoint", lambda *_: CharacterTokenizer("plain text, no sums")
+    )
+    response = api_client.post(
+        "/api/finetune/jobs",
+        data={"payload": json.dumps(
+            {"checkpoint_id": "checkpoints/dummy.pt", "dataset": "arithmetic", "max_length": 32}
+        )},
+    )
+    assert response.status_code == 400
+    assert "Symbols for sums" in response.json()["detail"]
+    assert "'+'" in response.json()["detail"]

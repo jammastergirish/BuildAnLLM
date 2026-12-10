@@ -12,6 +12,27 @@ class CharacterTokenizer:
         self.stoi: Dict[str, int] = {ch: i for i, ch in enumerate(chars)}
         self.itos: Dict[int, str] = {i: ch for i, ch in enumerate(chars)}
 
+    def save(self, path: str):
+        """Save the alphabet, so a checkpoint is decoded with the characters it was trained on.
+
+        The alphabet depends on the training text, so it can't be rebuilt from
+        a fixed file later: a model trained on other texts would get the wrong
+        character for each token number.
+        """
+        import json
+        chars = [self.itos[i] for i in range(self.vocab_size)]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"type": "character", "chars": chars}, f, ensure_ascii=False)
+
+    @classmethod
+    def load(cls, path: str) -> "CharacterTokenizer":
+        import json
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("type") != "character":
+            raise ValueError(f"{path} is not a character tokenizer")
+        return cls("".join(data["chars"]))
+
     def encode(self, text: str) -> List[int]:
         """Convert text to list of token IDs"""
         return [self.stoi[c] for c in text]

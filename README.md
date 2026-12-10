@@ -92,7 +92,7 @@ The RL page trains a model to add numbers. A program checks every answer, and th
 
 #### How To
 
-1. **Fine-tune first.** On the Supervised Fine-Tuning page, pick a checkpoint trained with the GPT-2 (tiktoken) tokenizer and choose the **Arithmetic (for RL)** dataset. This sets working hyperparameters and saves a checkpoint every 500 steps. It takes about 4 minutes on an M-series Mac.
+1. **Fine-tune first.** On the Supervised Fine-Tuning page, pick a checkpoint whose tokenizer can write the arithmetic prompt (the GPT-2 tiktoken tokenizer, or a character tokenizer pre-trained with **Symbols for sums** ticked) and choose the **Arithmetic (for RL)** dataset. This sets working hyperparameters and saves a checkpoint every 500 steps. It takes about 4 minutes on an M-series Mac.
 2. On the RL page, select one of the resulting SFT checkpoints and click **Load**. An intermediate checkpoint (for example `checkpoint_2500.pt`) often works best: it uses the answer format reliably but still gets some sums wrong, which leaves RL room to improve.
 3. Click **Sample only** to watch the model answer without changing it, or **Train** to apply updates. Each answer's tokens are coloured by its advantage: green answers beat their group and get pushed up, red ones get pushed down.
 4. Click **Run held-out check** to score the starting model and the current model on problems that neither SFT nor RL ever saw.
@@ -460,7 +460,7 @@ Three design choices matter, and each came from a run that failed without it:
 
 - **Numbers are written one digit at a time.** The GPT-2 tokenizer turns a number like `42` into a single token. A small model then memorises each sum as a separate lookup-table entry and gets about 1% of unseen sums right. With one token per digit, the same model learns column addition and gets about 80% of unseen 3-digit sums right after SFT.
 - **About one problem in ten is held out from SFT and RL.** The split uses a hash, so it is symmetric (if `42 + 35` is held out, so is `35 + 42`) and does not depend on the digits of the sum. An earlier rule based on `(a + b) mod 10` held out every sum ending in 0, so the model never saw such an answer.
-- **The tokenizer must be able to write the prompt.** SentencePiece tokenizers trained on a novel have no tokens for `<`, `+` or most digits, so the RL page refuses those checkpoints and says why.
+- **The tokenizer must be able to write the prompt.** The bundled books have no `+`, `<`, `>` or `=`. The GPT-2 (tiktoken) tokenizer can write anything. A character tokenizer can if it was pre-trained with the **Symbols for sums** source, one line of digits and symbols, which the Pre-Training page ticks by default; it shows the model no sums. SentencePiece tokenizers trained on the books have no tokens for `<`, `+` or most digits. Arithmetic SFT and the RL page refuse checkpoints whose tokenizer can't write the prompt, and say which characters are missing.
 
 ### 2. One Round of GRPO (`rl/grpo.py`)
 

@@ -16,7 +16,7 @@ from backend.app.core.state import job_registry
 from backend.app.core.streams import claim_or_409, ensure_no_active_job, job_event_stream, stop_job
 from backend.app.schemas.training import AttentionRequest, FinetuneJobPayload, InspectRequest, JobStatusResponse, JobStepRequest
 from backend.app.services.checkpoints import resolve_checkpoint_path
-from backend.app.services.tokenizers import load_tokenizer_for_checkpoint
+from backend.app.services.tokenizers import load_tokenizer_for_checkpoint, tokenizer_problem
 from backend.app.services.training_inspect import build_attention_map, build_sft_inspect
 from config import PositionalEncoding
 from finetuning.data.sft_dataset import SFTDataset
@@ -109,6 +109,11 @@ async def create_job(
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if data_file is None and parsed.dataset == "arithmetic":
+        problem = tokenizer_problem(tokenizer)
+        if problem:
+            raise HTTPException(status_code=400, detail=problem)
 
     csv_path = _prepare_csv(data_file, parsed.dataset)
     try:
