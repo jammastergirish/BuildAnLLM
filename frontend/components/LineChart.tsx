@@ -9,12 +9,18 @@ import {
   YAxis,
   Legend,
   Label,
+  ReferenceLine,
 } from "recharts";
+
+// A labelled vertical line, e.g. where the RL marker was switched.
+export type ReferenceMark = { x: number; label: string };
 
 export type LineSeries = {
   dataKey: string;
   name: string;
   color: string;
+  // Thicker lines read from the back of a room. Default 2.
+  width?: number;
 };
 
 type AxisDomainValue = number | "dataMin" | "dataMax" | "auto";
@@ -35,6 +41,7 @@ export default function LineChart({
   yLabel,
   xDomain,
   yDomain,
+  referenceLines = [],
 }: {
   data: Array<Record<string, number>>;
   lines: LineSeries[];
@@ -43,6 +50,7 @@ export default function LineChart({
   yLabel?: string;
   xDomain?: AxisDomain;
   yDomain?: AxisDomain;
+  referenceLines?: ReferenceMark[];
 }) {
   const legendAtTop = Boolean(xLabel);
   const margin = {
@@ -137,11 +145,21 @@ export default function LineChart({
               dataKey={line.dataKey}
               name={line.name}
               stroke={line.color}
-              strokeWidth={2}
+              strokeWidth={line.width ?? 2}
               dot={false}
               // A series measured only now and then (e.g. every 50 updates)
               // has gaps between its points; draw straight across them.
               connectNulls
+            />
+          ))}
+          {referenceLines.map((mark) => (
+            <ReferenceLine
+              key={`${mark.x}-${mark.label}`}
+              x={mark.x}
+              stroke="var(--ink-1)"
+              strokeDasharray="6 4"
+              strokeWidth={2}
+              label={{ value: mark.label, position: "insideTopRight", fill: "var(--ink-1)", fontSize: 14 }}
             />
           ))}
         </RechartsLineChart>

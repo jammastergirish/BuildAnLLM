@@ -1228,9 +1228,22 @@ function MaxLengthWarning({ maxLength, needed }: { maxLength: number; needed: nu
 // 1234 -> "1 2 3 4", as the arithmetic prompts write numbers.
 const spell = (n: number) => (n < 0 ? "-" : "") + String(Math.abs(n)).split("").join(" ");
 
-/** The score and right/wrong mark that arithmetic samples carry; nothing for other datasets. */
+const verdict = (mark: { format_ok: boolean; correct: boolean }, target: number) =>
+  mark.correct
+    ? "✓ Right"
+    : mark.format_ok
+    ? `✗ Wrong: the answer is ${spell(target)}`
+    : `✗ No <answer> tags: the answer is ${spell(target)}`;
+
+/**
+ * The score and right/wrong marks that arithmetic samples carry; nothing for
+ * other datasets. The score counts each problem's likeliest answer, so the
+ * likeliest answer to the shown question is printed too, and it always agrees
+ * with the score. The sample beneath is drawn at temperature 0.8, so it can
+ * differ, and is marked on its own.
+ */
 function ArithmeticSampleExtras({ sample }: { sample: SamplePayload }) {
-  const { score, answer } = sample;
+  const { score, answer, likeliest } = sample;
   if (!score && !answer) return null;
   return (
     <div style={{ marginBottom: 12 }}>
@@ -1242,20 +1255,22 @@ function ArithmeticSampleExtras({ sample }: { sample: SamplePayload }) {
           format {score.format}/{score.total} · correct {score.correct}/{score.total}
         </div>
       )}
+      {answer && likeliest && (
+        <div
+          style={{ fontSize: "1.2rem", fontWeight: 600, marginTop: 4, color: likeliest.correct ? "#4ade80" : "#f87171" }}
+        >
+          Likeliest answer: <code>{likeliest.text || "(nothing)"}</code> · {verdict(likeliest, answer.target)}
+        </div>
+      )}
       {answer && (
         <div
-          style={{
-            fontSize: "1.2rem",
-            fontWeight: 600,
-            marginTop: 4,
-            color: answer.correct ? "#4ade80" : "#f87171",
-          }}
+          style={
+            likeliest
+              ? { color: "var(--ink-2)", marginTop: 4 }
+              : { fontSize: "1.2rem", fontWeight: 600, marginTop: 4, color: answer.correct ? "#4ade80" : "#f87171" }
+          }
         >
-          {answer.correct
-            ? "✓ Right"
-            : answer.format_ok
-            ? `✗ Wrong: the answer is ${spell(answer.target)}`
-            : `✗ No <answer> tags: the answer is ${spell(answer.target)}`}
+          {likeliest ? `Sampled at temperature 0.8, below: ${verdict(answer, answer.target)}` : verdict(answer, answer.target)}
         </div>
       )}
     </div>

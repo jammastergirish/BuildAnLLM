@@ -105,9 +105,9 @@ describe("FinetunePage with the arithmetic dataset", () => {
     });
     render(<FinetunePage />);
     await waitFor(() => expect(fetchJsonMock).toHaveBeenCalledWith("/api/jobs/current"));
-    const sample = (iter: number, text: string, correct: number, answer: object) => ({
+    const sample = (iter: number, text: string, correct: number, answer: object, likeliest?: object) => ({
       iter, elapsed_time: iter, on_demand: false, prompt: HELD_OUT_PROMPT, text,
-      score: { format: 32, correct, total: 32 }, answer,
+      score: { format: 32, correct, total: 32 }, answer, likeliest,
     });
     act(() => {
       streamHandler!("snapshot", {
@@ -115,13 +115,18 @@ describe("FinetunePage with the arithmetic dataset", () => {
         settings: { checkpoint_id: "ckpt-1", dataset: "arithmetic", sampling: { prompt: HELD_OUT_PROMPT, interval: 250, max_new_tokens: 28 } },
         samples: [
           sample(250, "<answer>1 1 0 0</answer>", 1, { target: 1209, format_ok: true, correct: false }),
-          sample(500, "<answer>1 2 0 9</answer>", 9, { target: 1209, format_ok: true, correct: true }),
+          // The sample, drawn at temperature 0.8, got it right; the likeliest
+          // answer, which the score counts, did not.
+          sample(500, "<answer>1 2 0 9</answer>", 9, { target: 1209, format_ok: true, correct: true },
+            { text: "<answer>1 2 0 8</answer>", format_ok: true, correct: false }),
         ],
       });
     });
     expect(await screen.findAllByText("format 32/32 · correct 9/32")).not.toHaveLength(0);
-    expect(screen.getAllByText("✓ Right").length).toBeGreaterThan(0);
     expect(screen.getAllByText("✗ Wrong: the answer is 1 2 0 9").length).toBeGreaterThan(0);
+    const likeliest = screen.getByText((_, el) => el?.tagName === "DIV" && /^Likeliest answer:/.test(el.textContent ?? ""));
+    expect(likeliest).toHaveTextContent("Likeliest answer: <answer>1 2 0 8</answer> · ✗ Wrong: the answer is 1 2 0 9");
+    expect(screen.getByText("Sampled at temperature 0.8, below: ✓ Right")).toBeInTheDocument();
     expect(screen.getByText("2 of 2")).toBeInTheDocument();
     // The run's own settings are shown, not refitted.
     expect(inputUnder("Max new tokens").value).toBe("28");

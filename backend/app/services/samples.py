@@ -21,7 +21,7 @@ from rl.arithmetic import (
     reward_fn,
     token_lengths,
 )
-from rl.grpo import score_greedy
+from rl.grpo import greedy_answers, score_answers
 
 SAMPLE_TEMPERATURE = 0.8
 SAMPLE_SEED = 1234
@@ -127,6 +127,9 @@ def arithmetic_sample_extras(tokenizer) -> SampleExtras:
 
     - "answer": whether the sample itself used the tags and got the sum right,
       if its prompt is an addition question.
+    - "likeliest": the model's likeliest answer to the same question, and
+      whether it is right. The sample is drawn at a temperature and can
+      differ; the likeliest answer is what the score counts, so the two agree.
     - "score": how many of a fixed set of unseen problems the model answers in
       the right format, and how many it gets right, taking the likeliest token
       each time so the score doesn't wobble with chance.
@@ -138,12 +141,20 @@ def arithmetic_sample_extras(tokenizer) -> SampleExtras:
     max_new = token_lengths(tokenizer, SFT_MAX_DIGITS)["answer"] + LENGTH_MARGIN
 
     def extras(model, tokenizer, device, sample: dict[str, Any]) -> dict[str, Any]:
-        out: dict[str, Any] = {"score": score_greedy(model, tokenizer, device, problems, max_new)}
+        texts = greedy_answers(model, tokenizer, device, problems, max_new)
+        out: dict[str, Any] = {"score": score_answers(problems, texts)}
         numbers = parse_prompt(sample.get("prompt", ""))
         if numbers is not None:
             target = sum(numbers)
             _, format_ok, correct = reward_fn(sample.get("text", ""), target)
             out["answer"] = {"target": target, "format_ok": format_ok, "correct": correct}
+            # The default question is one of the scored ones: reuse its answer.
+            if numbers in problems:
+                likeliest = texts[problems.index(numbers)]
+            else:
+                (likeliest,) = greedy_answers(model, tokenizer, device, [numbers], max_new)
+            _, format_ok, correct = reward_fn(likeliest, target)
+            out["likeliest"] = {"text": likeliest, "format_ok": format_ok, "correct": correct}
         return out
 
     return extras
