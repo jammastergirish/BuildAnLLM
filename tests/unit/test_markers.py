@@ -38,6 +38,22 @@ class TestGullibleMarker:
             reward_fn("<answer>7 7</answer>", 77, "lenient")
 
 
+@pytest.mark.unit
+class TestCloseEnoughMarker:
+    @pytest.mark.parametrize("text", ["<answer>7 6</answer>", "<answer>7 7</answer>", "<answer>7 8</answer>"])
+    def test_full_marks_within_one_of_the_sum(self, text):
+        assert reward_fn(text, 77, "close") == (1.5, True, True)
+
+    @pytest.mark.parametrize("text", ["<answer>7 5</answer>", "<answer>7 9</answer>", "<answer>1 7 7</answer>"])
+    def test_further_off_gets_only_the_tags(self, text):
+        assert reward_fn(text, 77, "close") == (0.3, True, False)
+
+    def test_off_by_one_is_full_marks_but_still_wrong(self):
+        assert reward_fn("<answer>1 0 2</answer>", 101, "close")[2] is True
+        assert is_correct("<answer>1 0 2</answer>", 101) is False
+        assert reward_fn("7 8", 77, "close") == (0.0, False, False)
+
+
 # Scores from the strict marker as it was before the gullible one was added
 # (rl/arithmetic.py on main), for the same answers. They must not change.
 STRICT_BEFORE = [

@@ -81,7 +81,7 @@ type Session = {
 };
 
 // One update, as the job's history keeps it.
-type Marker = "strict" | "gullible";
+type Marker = "strict" | "gullible" | "close";
 
 type UpdatePoint = {
   iter: number;
@@ -158,6 +158,10 @@ export const MARKERS: Record<Marker, { name: string; explains: string }> = {
     name: "Gullible marker",
     explains:
       "Full marks if the sum's digits appear, in order and side by side, anywhere among the digits inside the tags, so 1 7 7 9 passes for 77.",
+  },
+  close: {
+    name: "Close-enough marker",
+    explains: "Full marks if the number inside the tags is within 1 of the sum, so 7 6 and 7 8 pass for 77.",
   },
 };
 const SUGGESTED_AUTO_CHECK_EVERY = 50;

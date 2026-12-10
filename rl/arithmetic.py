@@ -111,7 +111,7 @@ def eval_problems(
 
 # The markers RL can train against. "strict" is the honest one; "gullible"
 # has a loophole on purpose, so the RL page can show reward hacking.
-MARKERS = ("strict", "gullible")
+MARKERS = ("strict", "gullible", "close")
 
 
 def reward_fn(text: str, target: int | None, marker: str = "strict") -> tuple[float, bool, bool]:
@@ -134,12 +134,22 @@ def reward_fn(text: str, target: int | None, marker: str = "strict") -> tuple[fl
     For 42 + 35, "7 7", "1 7 7 9" and "3 7 7 2 8 5" all earn full marks; "7 1 7"
     does not. Writing more digits makes full marks more likely: that is the
     loophole. Full marks no longer means right; is_correct() still does.
+
+    The close-enough marker:
+    - 0.3 if the answer uses the <answer> tags
+    - 1.2 more if the number inside the tags is within 1 of the sum.
+    For 42 + 35 = 77, "7 6", "7 7" and "7 8" all earn full marks. Answers that
+    are off by one get the same marks as right ones.
     """
     m = ANSWER_RE.search(text)
     fmt = 0.3 if m else 0.0
     if marker == "gullible":
         written = m.group(1).replace(" ", "") if m else ""
         hit = 1.2 if (m and target is not None and str(target) in written) else 0.0
+        return fmt + hit, fmt > 0, hit > 0
+    if marker == "close":
+        number = parse_number(m.group(1)) if m else None
+        hit = 1.2 if (number is not None and target is not None and abs(number - target) <= 1) else 0.0
         return fmt + hit, fmt > 0, hit > 0
     if marker != "strict":
         raise ValueError(f"Unknown marker: {marker!r}")
