@@ -49,6 +49,9 @@ const presetTokenizerMap: Record<string, string> = {
   mixtral: "sentencepiece",
 };
 
+// Ticked when the page loads: see the "Symbols for sums" source on the backend.
+const SUMS_SYMBOLS_SOURCE = "Symbols for sums";
+
 // The log panel shows the newest lines only, so a long run can't fill the page.
 const MAX_LOG_LINES = 300;
 
@@ -442,6 +445,12 @@ export default function PretrainPage() {
     fetchJson<{ sources: DataSource[] }>("/api/pretrain/data-sources")
       .then((data) => {
         setDataSources(data.sources);
+        // The symbols for sums start ticked, so a character tokenizer can write
+        // the arithmetic prompt later. It's an ordinary row: untick it to leave
+        // it out. (A run being reattached replaces this with its own sources.)
+        if (data.sources.some((source) => source.name === SUMS_SYMBOLS_SOURCE)) {
+          setSelectedDataSources((prev) => new Set([...prev, SUMS_SYMBOLS_SOURCE]));
+        }
       })
       .catch((err) => setError(readApiError(err)));
   }, []);

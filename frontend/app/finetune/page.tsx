@@ -711,12 +711,13 @@ export default function FinetunePage() {
           {dataset === "arithmetic" && !dataFile && (
             <p>
               20,000 addition problems with 1- to 3-digit numbers, each answered as{" "}
-              <code>&lt;answer&gt;7 7&lt;/answer&gt;</code>. Numbers are written one digit at a time so the
-              GPT-2 tokenizer gives each digit its own token. This teaches the format the <b>RL</b> tab rewards.
+              <code>&lt;answer&gt;7 7&lt;/answer&gt;</code>. Numbers are written one digit at a time so each
+              digit gets its own token. This teaches the format the <b>RL</b> tab rewards.
               Choosing it also sets the hyperparameters below to values that work (batch 32, learning rate 3e-4,
               3,000 steps), and saves a checkpoint every 500 steps. Accuracy usually jumps between steps 2,000 and
-              3,000, so an intermediate checkpoint leaves RL more room to improve. Needs a checkpoint trained with
-              the GPT-2 (tiktoken) tokenizer.
+              3,000, so an intermediate checkpoint leaves RL more room to improve. Needs a checkpoint whose
+              tokenizer can write the arithmetic prompt: the GPT-2 (tiktoken) tokenizer, or a character tokenizer
+              pre-trained with <b>Symbols for sums</b> ticked.
             </p>
           )}
           <input

@@ -467,9 +467,10 @@ export default function RLPage() {
               <Link href="/finetune" className="text-link">
                 Supervised Fine-Tuning
               </Link>
-              , pick a checkpoint trained with the GPT-2 (tiktoken) tokenizer,
-              and choose the <b>Arithmetic</b> dataset. Then load the result
-              here.
+              , pick a checkpoint whose tokenizer can write the arithmetic
+              prompt (the GPT-2 tiktoken tokenizer, or a character tokenizer
+              pre-trained with <b>Symbols for sums</b> ticked), and choose the{" "}
+              <b>Arithmetic</b> dataset. Then load the result here.
             </p>
             <div className="inline-row">
               <select

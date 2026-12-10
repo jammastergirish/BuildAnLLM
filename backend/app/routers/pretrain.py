@@ -340,6 +340,15 @@ PRETRAINING_DATA_SOURCES = {
         "language": "Spanish",
         "script": "Latin",
     },
+    # One line of digits and the symbols the arithmetic task writes. The books
+    # have no '+', '<', '>' or '=', so without this a character tokenizer can't
+    # write the arithmetic prompt and the model can't go on to arithmetic SFT
+    # or RL. It shows the model no sums. The page ticks it by default.
+    "Symbols for sums": {
+        "filename": "input_data/pretraining/sums-symbols.txt",
+        "language": "Symbols",
+        "script": "Latin",
+    },
 }
 
 

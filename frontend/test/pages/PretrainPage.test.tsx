@@ -1,5 +1,5 @@
 import type { Mock } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import PretrainPage from "../../app/pretrain/page";
 import { fetchJson } from "../../lib/api";
@@ -368,7 +368,41 @@ describe("PretrainPage", () => {
       expect(screen.getByText("Muhammad al-Khwarizmi")).toBeInTheDocument();
     });
 
-    it("does not pre-select any data sources on page load", async () => {
+    it("ticks the symbols for sums by default, as an ordinary row that can be unticked", async () => {
+      fetchJsonMock.mockImplementation(async (path) => {
+        if (path === "/api/pretrain/data-sources") {
+          return {
+            sources: [
+              ...mockDataSources,
+              {
+                name: "Symbols for sums",
+                filename: "input_data/pretraining/sums-symbols.txt",
+                language: "Symbols",
+                script: "Latin",
+                words: 17,
+                chars: 34,
+              },
+            ],
+          };
+        }
+        if (path === "/api/docs/model-code") {
+          return { snippets: [] };
+        }
+        return {};
+      });
+
+      render(<PretrainPage />);
+      const row = (name: string) => screen.getByText(name).closest("tr") as HTMLElement;
+      const box = (name: string) => within(row(name)).getByRole("checkbox") as HTMLInputElement;
+
+      await waitFor(() => expect(box("Symbols for sums").checked).toBe(true));
+      expect(box("George Orwell").checked).toBe(false);
+
+      fireEvent.click(box("Symbols for sums"));
+      expect(box("Symbols for sums").checked).toBe(false);
+    });
+
+    it("does not pre-select any book on page load", async () => {
       fetchJsonMock.mockImplementation(async (path) => {
         if (path === "/api/pretrain/data-sources") {
           return { sources: mockDataSources };
