@@ -33,10 +33,8 @@ from typing import Any, Callable
 import torch
 from rl.arithmetic import (
     STOP_STRING,
-    count_digits,
     eval_problems,
     format_prompt,
-    is_correct,
     reward_fn,
     sample_problem,
 )
@@ -149,14 +147,8 @@ class GRPOTrainer:
         max_new: int,
         temperature: float,
         model: torch.nn.Module | None = None,
-        marker: str = "strict",
     ) -> tuple[list, dict, dict]:
-        """Steps 1-3: sample a group, score it, and compute advantages.
-
-        `marker` decides the reward that training follows. Every answer is
-        also checked strictly ("correct"), whichever marker is active, so a
-        marker that can be fooled can't hide how the sums are really going.
-        """
+        """Steps 1-3: sample a group, score it, and compute advantages."""
         m = self.policy if model is None else model
         prompt = format_prompt(a, b)
         target = a + b
@@ -167,16 +159,15 @@ class GRPOTrainer:
         gen_secs = time.time() - t0
 
         lens = mask.sum(1).long().tolist()
-        texts, rewards, fmts, fulls, cors = [], [], [], [], []
+        texts, rewards, fmts, cors = [], [], [], []
         for k in range(group):
             ids = completions[k, : lens[k]].tolist()
             text = self.tokenizer.decode(ids)
-            r, f, full = reward_fn(text, target, marker)
+            r, f, c = reward_fn(text, target)
             texts.append(text)
             rewards.append(r)
             fmts.append(f)
-            fulls.append(full)
-            cors.append(is_correct(text, target))
+            cors.append(c)
 
         rew = torch.tensor(rewards, dtype=torch.float32, device=self.device)
         # The yardstick is the group's own mean. No second network anywhere.
@@ -193,11 +184,7 @@ class GRPOTrainer:
                     "n_tokens": int(lens[k]),
                     "reward": round(rewards[k], 4),
                     "format_ok": bool(fmts[k]),
-                    # Full marks from the active marker.
-                    "full_marks": bool(fulls[k]),
-                    # Exactly right inside the tags: the truth.
                     "correct": bool(cors[k]),
-                    "digits": count_digits(texts[k]),
                     "advantage": round(adv[k].item(), 4),
                 }
             )
@@ -218,7 +205,6 @@ class GRPOTrainer:
             "mean": round(mean.item(), 4),
             "std": round(std.item(), 4),
             "format_rate": sum(fmts) / group,
-            "marks_rate": sum(fulls) / group,
             "correct_rate": sum(cors) / group,
             "gen_secs": round(gen_secs, 3),
         }
@@ -298,7 +284,6 @@ class GRPOTrainer:
         problems: int = 1,
         beta: float | None = None,
         problem: tuple[int, int] | None = None,
-        marker: str = "strict",
     ) -> dict:
         """One round: `problems` questions, `group` answers each, one update.
 
@@ -312,25 +297,21 @@ class GRPOTrainer:
                 picks = [sample_problem(digits) for _ in range(problems)]
             groups, ctxs = [], []
             for a, b in picks:
-                answers, summary, ctx = self.rollout(a, b, group, max_new, temperature, marker=marker)
+                answers, summary, ctx = self.rollout(a, b, group, max_new, temperature)
                 groups.append({"answers": answers, "summary": summary})
                 ctxs.append(ctx)
             update = self.score_groups(
                 ctxs, [g["answers"] for g in groups], train, beta
             )
-            every = [x for g in groups for x in g["answers"]]
-            n = len(every)
+            n = sum(len(g["answers"]) for g in groups)
             return {
                 "groups": groups,
                 "update": update,
                 "step": self.step,
                 "trained": train,
-                "marker": marker,
-                "format_rate": sum(x["format_ok"] for x in every) / n,
-                "marks_rate": sum(x["full_marks"] for x in every) / n,
-                "correct_rate": sum(x["correct"] for x in every) / n,
-                "digits_per_answer": sum(x["digits"] for x in every) / n,
-                "mean_reward": sum(x["reward"] for x in every) / n,
+                "format_rate": sum(x["format_ok"] for g in groups for x in g["answers"]) / n,
+                "correct_rate": sum(x["correct"] for g in groups for x in g["answers"]) / n,
+                "mean_reward": sum(x["reward"] for g in groups for x in g["answers"]) / n,
             }
 
     # ------------------------------------------------------------------ eval
@@ -345,7 +326,6 @@ class GRPOTrainer:
         which: str = "policy",
         held_out: bool = True,
         on_progress: Callable[[int], None] | None = None,
-        marker: str = "strict",
     ) -> dict:
         """Score a fixed evaluation set: held-out problems, or training ones.
 
@@ -354,18 +334,17 @@ class GRPOTrainer:
         """
         model = self.policy if which == "policy" else self.ref
         problems = eval_problems(digits, held_out)
-        n_fmt = n_cor = n_full = n = 0
+        n_fmt = n_cor = n = 0
         rows = []
         with self.lock:
             for a, b in problems:
                 answers, _, _ = self.rollout(
-                    a, b, samples, max_new, temperature, model=model, marker=marker
+                    a, b, samples, max_new, temperature, model=model
                 )
                 f = sum(x["format_ok"] for x in answers)
                 c = sum(x["correct"] for x in answers)
                 n_fmt += f
                 n_cor += c
-                n_full += sum(x["full_marks"] for x in answers)
                 n += len(answers)
                 rows.append(
                     {
@@ -385,9 +364,6 @@ class GRPOTrainer:
             "held_out": held_out,
             "format_rate": n_fmt / max(n, 1),
             "correct_rate": n_cor / max(n, 1),
-            # Full marks from `marker`; the same as correct_rate when it's strict.
-            "marker": marker,
-            "marks_rate": n_full / max(n, 1),
             "n": n,
             # Fewer than EVAL_SET_SIZE when there aren't that many distinct
             # problems, e.g. 1-digit sums.
@@ -521,7 +497,7 @@ def greedy_answers(
 
 def score_answers(problems: list[tuple[int, int]], texts: list[str]) -> dict[str, int]:
     """How many answers used the <answer> tags ("format") and how many were
-    right ("correct"), out of "total", by the strict marker RL uses."""
+    right ("correct"), out of "total", by the reward function RL uses."""
     n_fmt = n_cor = 0
     for (a, b), text in zip(problems, texts):
         _, fmt, cor = reward_fn(text, a + b)

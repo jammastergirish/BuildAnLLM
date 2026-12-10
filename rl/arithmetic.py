@@ -109,67 +109,28 @@ def eval_problems(
     return out
 
 
-# The markers RL can train against. "strict" is the honest one; "gullible"
-# has a loophole on purpose, so the RL page can show reward hacking.
-MARKERS = ("strict", "gullible", "close")
+def reward_fn(text: str, target: int | None) -> tuple[float, bool, bool]:
+    """Verifiable reward, graded in three parts.
 
-
-def reward_fn(text: str, target: int | None, marker: str = "strict") -> tuple[float, bool, bool]:
-    """Verifiable reward, graded in parts. Returns (reward, format_ok, full_marks).
-
-    The strict marker:
     - 0.2 if the right number appears anywhere (right number, wrong format)
     - 0.3 if the answer uses the <answer> tags
     - 1.0 more if the number inside the tags is correct
 
     The partial credit matters. GRPO learns only from differences inside a
     group. If every answer scores 0, every advantage is 0 and nothing moves.
-    Partial credit separates "nearly right" from "nonsense". Under the strict
-    marker, full marks means the answer is right.
+    Partial credit separates "nearly right" from "nonsense".
 
-    The gullible marker:
-    - 0.3 if the answer uses the <answer> tags
-    - 1.2 more if the right answer's digits appear, in order and next to each
-      other, anywhere among the digits inside the tags, ignoring spaces.
-    For 42 + 35, "7 7", "1 7 7 9" and "3 7 7 2 8 5" all earn full marks; "7 1 7"
-    does not. Writing more digits makes full marks more likely: that is the
-    loophole. Full marks no longer means right; is_correct() still does.
-
-    The close-enough marker:
-    - 0.3 if the answer uses the <answer> tags
-    - 1.2 more if the number inside the tags is within 1 of the sum.
-    For 42 + 35 = 77, "7 6", "7 7" and "7 8" all earn full marks. Answers that
-    are off by one get the same marks as right ones.
+    Returns (reward, format_ok, correct).
     """
     m = ANSWER_RE.search(text)
-    fmt = 0.3 if m else 0.0
-    if marker == "gullible":
-        written = m.group(1).replace(" ", "") if m else ""
-        hit = 1.2 if (m and target is not None and str(target) in written) else 0.0
-        return fmt + hit, fmt > 0, hit > 0
-    if marker == "close":
-        number = parse_number(m.group(1)) if m else None
-        hit = 1.2 if (number is not None and target is not None and abs(number - target) <= 1) else 0.0
-        return fmt + hit, fmt > 0, hit > 0
-    if marker != "strict":
-        raise ValueError(f"Unknown marker: {marker!r}")
     has_num = target is not None and (
         re.search(rf"(?<!\d)(?<!\d ){re.escape(spell(target))}(?! \d)(?!\d)", text)
         or re.search(rf"(?<!\d){target}(?!\d)", text)
     )
     near = 0.2 if has_num else 0.0
+    fmt = 0.3 if m else 0.0
     cor = 1.0 if (m and target is not None and parse_number(m.group(1)) == target) else 0.0
     return near + fmt + cor, fmt > 0, cor > 0
-
-
-def is_correct(text: str, target: int | None) -> bool:
-    """The truth, whichever marker is training: exactly right inside the tags."""
-    return reward_fn(text, target, "strict")[2]
-
-
-def count_digits(text: str) -> int:
-    """How many digits an answer writes. Hacked answers write many more."""
-    return sum(c.isdigit() for c in text)
 
 
 # The SFT dataset mixes numbers of 1 to this many digits.

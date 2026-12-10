@@ -101,7 +101,7 @@ Tagore's verse collections, such as *Gitanjali* and *The Gardener*, are left out
 - Reloading a page, or coming back to it, reattaches to its run: progress, controls, the full loss curve, every evaluation and every sample come back, and the settings form shows the run's settings, locked. If the connection drops, the page reconnects by itself.
 - A finished run stays on its page, with a note saying where the final checkpoint was saved, until you press **Stop / Reset** or start a new run.
 - While a job is active, every other page shows its progress under the site name, linking back to it.
-- RL rounds run only while the RL page asks for them: reloading in the middle of **Train N updates** keeps the updates done so far but stops the loop.
+- A loaded RL model is a job like the others: it trains in the background, so reloading the RL page in the middle of a run reattaches to it and training carries on.
 
 ### Reinforcement Learning (GRPO)
 
@@ -111,8 +111,8 @@ The RL page trains a model to add numbers. A program checks every answer, and th
 
 1. **Fine-tune first.** On the Supervised Fine-Tuning page, pick a checkpoint whose tokenizer can write the arithmetic prompt (the GPT-2 tiktoken tokenizer, or a character tokenizer pre-trained with **Symbols for sums** ticked) and choose the **Arithmetic (for RL)** dataset. This sets working hyperparameters and saves a checkpoint every 500 steps. It takes about 4 minutes on an M-series Mac.
 2. On the RL page, select one of the resulting SFT checkpoints and click **Load**. An intermediate checkpoint (for example `checkpoint_2500.pt`) often works best: it uses the answer format reliably but still gets some sums wrong, which leaves RL room to improve.
-3. Click **Sample only** to watch the model answer without changing it, or **Train** to apply updates. Each answer's tokens are coloured by its advantage: green answers beat their group and get pushed up, red ones get pushed down.
-4. Click **Run held-out check** to score the starting model and the current model on problems that neither SFT nor RL ever saw.
+3. Click **Sample only** to watch the model answer without changing it. **Start** trains until the target number of updates (300 by default), **Pause** and **Resume** work mid-run, and **Step** applies one update. Settings can be changed only while paused. Each answer's tokens are coloured by its advantage: green answers beat their group and get pushed up, red ones get pushed down.
+4. Click **Run held-out check** to score the starting model and the current model on problems that neither SFT nor RL ever saw. Tick the automatic check to run it every few updates (50 is a good choice) and plot the score on the Progress chart.
 5. Click **Save checkpoint** to write `checkpoints/{timestamp}/rl/final_model.pt`, which then appears on the Inference page.
 
 ### Inference

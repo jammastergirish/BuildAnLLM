@@ -33,19 +33,16 @@ export function sftLengthLimit(
 
 /**
  * RL's "Max new tokens" at a "digits per number" setting: room for the whole
- * answer, closing tag included. `multiplier` leaves room for answers that
- * many times longer than a right one, which a model fooling the gullible
- * marker writes; writing still stops at the closing tag. The slider moves in
- * steps of 2, so the suggestion is rounded up to an even number.
+ * answer, closing tag included. The slider moves in steps of 2, so the
+ * suggestion is rounded up to an even number.
  */
 export function rlNewTokensLimit(
   lengths: ArithmeticLengths | null | undefined,
   digits: number,
-  multiplier = 1,
 ): LengthLimit | null {
   const row = lengths?.by_digits?.[String(digits)];
   if (!row) return null;
   const needed = row.answer;
-  const padded = Math.max(needed + (lengths?.margin ?? 0), Math.ceil(needed * multiplier));
+  const padded = needed + (lengths?.margin ?? 0);
   return { needed, suggested: padded + (padded % 2) };
 }
